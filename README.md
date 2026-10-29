@@ -96,6 +96,8 @@ The sidebar lists only sessions created by Grok Remote. Archive and trash are ap
 
 ## Attachments
 
+Add files with the attachment button, drag them onto the composer, or paste files and screenshots into the message box.
+
 Attachments use the separate [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) project. The browser requests a one-time ticket through the authenticated WebSocket and streams bytes to same-origin `/attachments/upload`. Grok Remote does not copy attachment storage; it stores only public metadata and attachment IDs, maintains leases while work is queued, running, or waiting for approval, and gives the real paths to Grok CLI when the message is sent. Follow that project's deployment docs; do not take the service code from the Codex Remote repository.
 
 A message may reference up to 100 attachments, each up to 25 MiB. The page shows original names and never storage paths. Grok Remote does not decode file contents by MIME type or reject ordinary files. Whether Grok can read a format depends on the installed Grok version and its available tools.
