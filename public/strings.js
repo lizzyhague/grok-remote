@@ -84,6 +84,10 @@ window.grokRemoteStrings = {
   "viewer.loginLink": { zh: "登录后查看", en: "Sign in to view" },
 
   "approval.decline": {"zh":"拒绝","en":"Decline"},
+  "attachment.dropHere": { zh: "松开上传", en: "Drop to upload" },
+  "attachment.noFolders": { zh: "不支持文件夹。", en: "Folders are not supported." },
+  "attachment.noWebContent": { zh: "不支持链接或网页内容。", en: "Links and web content are not supported." },
+  "attachment.tooLarge": { zh: "超过 25 MiB 上限", en: "Over the 25 MiB limit" },
   "attachment.failed": {"zh":"附件上传失败。","en":"The attachment upload failed."},
   "attachment.limit": {"zh":"一条消息最多附加 {count} 个文件。","en":"A message can have at most {count} attachments."},
   "attachment.limitPartial": {"zh":"一条消息最多附加 {count} 个文件，只处理了前 {available} 个。","en":"A message can have at most {count} attachments; only the first {available} were added."},

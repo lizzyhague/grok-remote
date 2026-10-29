@@ -23,6 +23,7 @@ const OUTBOX_KEY = "grok-remote.outbox-v1";
 const ATTACHMENT_DRAFTS_KEY = "grok-remote.attachment-drafts-v1";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_MESSAGE_ATTACHMENTS = 100;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_COMMAND_OUTPUT = 100_000;
 const TOOL_TITLE_LIMIT = 48;
 const TEMPORARY_INFO = Object.freeze({ lifetime: "temporary", tone: "info" });
@@ -309,6 +310,97 @@ elements.attachmentInput.addEventListener("change", () => {
   const files = [...elements.attachmentInput.files];
   elements.attachmentInput.value = "";
   void uploadFiles(files);
+});
+
+function canAddAttachments() {
+  return state.socket?.readyState === WebSocket.OPEN && state.connectionReady &&
+    Boolean(state.currentSessionId) && !state.navigationBusy && !state.sessionLoading;
+}
+
+function clearAttachmentDrag() {
+  elements.composer.classList.remove("file-drag-over");
+  elements.composer.removeAttribute("data-drop-label");
+}
+
+function isFileDrag(event) {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+}
+
+for (const name of ["dragenter", "dragover"]) {
+  elements.composer.addEventListener(name, (event) => {
+    if (!isFileDrag(event) || !canAddAttachments()) {
+      clearAttachmentDrag();
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    elements.composer.classList.add("file-drag-over");
+    elements.composer.setAttribute("data-drop-label", t("attachment.dropHere"));
+  });
+}
+elements.composer.addEventListener("dragleave", (event) => {
+  if (!elements.composer.contains(event.relatedTarget)) clearAttachmentDrag();
+});
+elements.composer.addEventListener("drop", (event) => {
+  event.preventDefault();
+  clearAttachmentDrag();
+  if (!canAddAttachments()) return;
+  const transfer = event.dataTransfer;
+  const files = [];
+  let folders = false;
+  let unsupported = false;
+  // Entry access is synchronous: browsers protect the drag data after this event.
+  if (transfer?.items?.length) {
+    for (const item of transfer.items) {
+      if (item.kind !== "file") {
+        unsupported = true;
+        continue;
+      }
+      if (item.webkitGetAsEntry?.()?.isDirectory) {
+        folders = true;
+        continue;
+      }
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+  } else {
+    files.push(...(transfer?.files ?? []));
+    unsupported = files.length === 0;
+  }
+  const notices = [];
+  if (folders) notices.push(t("attachment.noFolders"));
+  if (unsupported && files.length === 0 && !folders) notices.push(t("attachment.noWebContent"));
+  void uploadFiles(files, notices);
+});
+
+// A drop anywhere else must never navigate away from the conversation.
+document.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  if (!canAddAttachments()) clearAttachmentDrag();
+});
+document.addEventListener("drop", (event) => {
+  event.preventDefault();
+  clearAttachmentDrag();
+});
+document.addEventListener("dragend", clearAttachmentDrag);
+document.addEventListener("dragleave", (event) => {
+  if (!event.relatedTarget) clearAttachmentDrag();
+});
+window.addEventListener("blur", clearAttachmentDrag);
+
+elements.messageInput.addEventListener("paste", (event) => {
+  const files = Array.from(event.clipboardData?.files ?? []);
+  if (!files.length || !canAddAttachments()) return;
+  event.preventDefault();
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  void uploadFiles(files.map((file, index) => {
+    if (!/^image\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name) || !file.type.startsWith("image/")) return file;
+    const extension = file.name.split(".").pop().toLowerCase();
+    const suffix = files.length > 1 ? `-${index + 1}` : "";
+    return new File([file], `screenshot-${stamp}${suffix}.${extension}`, { type: file.type, lastModified: file.lastModified });
+  }));
 });
 
 elements.renameSessionForm.addEventListener("submit", (event) => {
@@ -1305,16 +1397,16 @@ async function sendMessage(text, attachments) {
  * Accept file selection regardless of connection state. Mobile pickers often background the page and break the
  * connection; startUpload() queues the file until reconnection instead of silently losing it.
  */
-async function uploadFiles(files) {
-  if (!state.currentSessionId || !state.projectId || files.length === 0) return;
-  const available = MAX_MESSAGE_ATTACHMENTS - state.pendingAttachments.length;
-  if (available <= 0) {
-    showNotice(t("attachment.limit", { count: MAX_MESSAGE_ATTACHMENTS }), TEMPORARY_WARNING);
-    return;
+async function uploadFiles(files, notices = []) {
+  // The connection may still be restoring when the system file picker returns; retain the files first and decide when to upload afterward.
+  if (!state.currentSessionId || !state.projectId) return;
+  const available = Math.max(0, MAX_MESSAGE_ATTACHMENTS - state.pendingAttachments.length);
+  if (files.length && available === 0) {
+    notices.push(t("attachment.limit", { count: MAX_MESSAGE_ATTACHMENTS }));
+  } else if (files.length > available) {
+    notices.push(t("attachment.limitPartial", { count: MAX_MESSAGE_ATTACHMENTS, available }));
   }
-  if (files.length > available) {
-    showNotice(t("attachment.limitPartial", { count: MAX_MESSAGE_ATTACHMENTS, available }), TEMPORARY_WARNING);
-  }
+  if (notices.length) showNotice(notices.join(" "), TEMPORARY_WARNING);
   await Promise.all(files.slice(0, available).map((file) => uploadFile(file)));
 }
 
@@ -1335,6 +1427,12 @@ async function uploadFile(file) {
   state.pendingAttachments.push(draft);
   renderAttachmentList();
   updateControls();
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    Object.assign(draft, { status: "failed", statusKey: "attachment.tooLarge", file: null });
+    renderAttachmentList();
+    updateControls();
+    return;
+  }
   await startUpload(draft);
 }
 
@@ -2238,8 +2336,9 @@ function updateControls() {
     : state.busy
     ? t("composer.placeholderBusy")
     : t("composer.placeholder");
-  elements.attachmentButton.disabled = !connected || !hasSession || navigationBusy ||
+  elements.attachmentButton.disabled = !canAddAttachments() ||
     state.pendingAttachments.length >= MAX_MESSAGE_ATTACHMENTS;
+  if (!canAddAttachments()) clearAttachmentDrag();
   elements.commandMenuButton.disabled = !connected || !hasSession || state.taskRunning ||
     state.busy || hasText || hasAttachments;
   elements.rewindShortcut.disabled = !connected || !hasSession || state.taskRunning || state.busy || confirmLocked;

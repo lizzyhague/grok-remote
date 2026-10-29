@@ -26,7 +26,9 @@ function harness() {
     t: (key) => key,
     window: { clearTimeout() {} },
     location: { protocol: "https:", host: "example.test", search: "" },
-    MAX_MESSAGE_ATTACHMENTS: 100, ATTACHMENT_DRAFTS_KEY: "drafts",
+    MAX_MESSAGE_ATTACHMENTS: 100,
+    MAX_ATTACHMENT_BYTES: 25 * 1024 * 1024,
+    ATTACHMENT_DRAFTS_KEY: "drafts",
     TEMPORARY_ERROR: { lifetime: "temporary", tone: "error" },
     setKeyedText(element, key) { element.textContent = key; },
     state: {
@@ -263,4 +265,15 @@ test("initial connection without a session still initializes the empty view", as
   assert.equal(h.counters.cleared, 1);
   assert.equal(h.context.state.connectionReady, true);
   assert.equal(h.requests.some((r) => r.type === "session.resume"), false);
+});
+
+test("oversized files fail locally even while disconnected", async () => {
+  const h = harness();
+  await h.context.uploadFiles([{ name: "big.bin", size: 25 * 1024 * 1024 + 1 }]);
+  const draft = h.context.state.pendingAttachments.at(-1);
+  assert.equal(draft.status, "failed");
+  assert.equal(draft.statusKey, "attachment.tooLarge");
+  assert.equal(draft.file, null);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.uploads.length, 0);
 });

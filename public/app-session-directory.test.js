@@ -310,6 +310,7 @@ test("busy states disable the bar and checkboxes with the backend reason", () =>
   });
   vm.runInContext([
     section("function visibleSessionSummaries(", "function mergeSessions("),
+    section("function canAddAttachments()", "function isFileDrag("),
     section("function updateControls()", "function openSidebar()"),
   ].join("\n"), context);
 
