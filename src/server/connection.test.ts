@@ -518,3 +518,33 @@ function makeServices(turns: TurnApi): BrowserConnectionServices {
     presence,
   };
 }
+
+test("ping and read-only lists bypass a blocked resume while event catch-up stays ordered", async (t) => {
+  const turns = fakeTurns();
+  const services = makeServices(turns);
+  const socket = new FakeSocket();
+  const connection = new BrowserConnection("test", socket, services);
+  let release!: () => void;
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const open = services.sessions.open;
+  services.sessions.open = async (...args) => { started(); await gate; return open(...args); };
+  t.after(async () => { await connection.disconnect(); services.presence.dispose(); });
+  connection.receiveText(JSON.stringify({ type: "session.resume", requestId: "slow", projectId: "projects/demo", sessionId: "session-1" }));
+  await entered;
+  try {
+    assert.equal(connection.receiveText("not json"), false);
+    assert.equal(connection.receiveText('{"type":"connection.ping","requestId":"ping"}'), true);
+    for (const type of ["projects.list", "commands.list", "sessions.list"]) {
+      connection.receiveText(JSON.stringify({ type, requestId: type, projectId: "projects/demo" }));
+    }
+    connection.receiveText('{"type":"events.resume","requestId":"events","afterSeq":0}');
+    await new Promise((resolve) => setImmediate(resolve));
+    const ids = socket.messages.map((message) => (message as { requestId: string }).requestId);
+    for (const id of ["ping", "projects.list", "commands.list", "sessions.list"]) assert.ok(ids.includes(id));
+    assert.equal(ids.includes("events"), false);
+  } finally { release(); await connection.whenIdle(); }
+  const ids = socket.messages.map((message) => (message as { requestId: string }).requestId);
+  assert.ok(ids.indexOf("slow") < ids.indexOf("events"));
+});

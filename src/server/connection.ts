@@ -1,3 +1,4 @@
+import { sliceTurnPage } from "../sessions/history.ts";
 import { COMMAND_CATALOG } from "../commands/catalog.ts";
 import { CommandRunner } from "../commands/runner.ts";
 import type { ProjectSummary } from "../projects/catalog.ts";
@@ -108,6 +109,7 @@ export class BrowserConnection {
   readonly #unsubscribeSessionChanges: () => void;
   #countedPresence = false;
   #disconnected = false;
+  readonly #backgroundRequests = new Set<Promise<void>>();
   #queue: Promise<void> = Promise.resolve();
   #projectId: string | null = null;
   #sessionId: string | null = null;
@@ -135,19 +137,35 @@ export class BrowserConnection {
     }) ?? (() => {});
   }
 
-  receiveText(source: string): void {
-    if (this.#disconnected) return;
-    this.#queue = this.#queue.then(() => this.#process(source)).catch((error: unknown) => {
-      this.#send({
-        type: "error",
-        requestId: null,
-        error: { code: "internal_error", message: publicErrorMessage(error) },
-      });
+  receiveText(source: string): boolean {
+    if (this.#disconnected) return false;
+    let request: BrowserRequest;
+    try { request = parseBrowserRequest(source); }
+    catch (error) {
+      this.#send({ type: "error", requestId: error instanceof ProtocolError ? error.requestId : null,
+        error: { code: error instanceof ProtocolError ? error.code : "internal_error",
+          message: error instanceof ProtocolError ? error.message : publicErrorMessage(error) } });
+      return false;
+    }
+    if (request.type === "connection.ping") {
+      this.#send({ type: "response", requestId: request.requestId, ok: true, data: {} });
+      return true;
+    }
+    const process = () => this.#process(request).catch((error: unknown) => {
+      this.#send({ type: "error", requestId: request.requestId,
+        error: { code: "internal_error", message: publicErrorMessage(error) } });
     });
+    if (["projects.list", "commands.list", "sessions.list"].includes(request.type)) {
+      const operation = process();
+      this.#backgroundRequests.add(operation);
+      void operation.finally(() => this.#backgroundRequests.delete(operation));
+    } else this.#queue = this.#queue.then(process);
+    return true;
   }
 
-  whenIdle(): Promise<void> {
-    return this.#queue;
+  async whenIdle(): Promise<void> {
+    await this.#queue;
+    await Promise.all([...this.#backgroundRequests]);
   }
 
   async disconnect(): Promise<void> {
@@ -163,22 +181,7 @@ export class BrowserConnection {
     void this.#queue.finally(() => this.#services.locks.disconnect(this.#id));
   }
 
-  async #process(source: string): Promise<void> {
-    let request: BrowserRequest;
-    try {
-      request = parseBrowserRequest(source);
-    } catch (error) {
-      if (error instanceof ProtocolError) {
-        this.#send({
-          type: "error",
-          requestId: error.requestId,
-          error: { code: error.code, message: error.message },
-        });
-        return;
-      }
-      throw error;
-    }
-
+  async #process(request: BrowserRequest): Promise<void> {
     try {
       const data = await this.#dispatch(request);
       this.#send({ type: "response", requestId: request.requestId, ok: true, data });
@@ -193,6 +196,7 @@ export class BrowserConnection {
 
   async #dispatch(request: BrowserRequest): Promise<unknown> {
     switch (request.type) {
+      case "connection.ping": return {};
       case "projects.list":
         return { projects: await this.#services.projects.list() };
       case "sessions.list":
@@ -312,10 +316,9 @@ export class BrowserConnection {
   }
 
   #loadOlder(): { tasks: TurnSnapshot[]; hasOlder: boolean } {
-    const start = Math.max(0, this.#older.length - 20);
-    const tasks = this.#older.slice(start);
-    this.#older.length = start;
-    return { tasks, hasOlder: this.#older.length > 0 };
+    const page = sliceTurnPage(this.#older);
+    this.#older = page.older;
+    return { tasks: page.tasks, hasOlder: this.#older.length > 0 };
   }
 
   async #sendMessage(

@@ -45,6 +45,7 @@ Direct child directories become selectable projects. Set at least these values i
 | --- | --- |
 | `GROK_REMOTE_TOKEN` | Random value generated above, at least 32 characters |
 | `GROK_REMOTE_PORT` | Unused loopback port; defaults to 3000 |
+| `GROK_REMOTE_WS_COMPRESSION` | WebSocket compression, enabled by default; accepts `1`/`true`/`on` or `0`/`false`/`off`. Invalid values prevent startup. |
 | `GROK_REMOTE_PROJECTS_CONFIG` | Absolute path to `config/projects.json` |
 | `GROK_BIN` | Absolute path returned by `command -v grok` |
 

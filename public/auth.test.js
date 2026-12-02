@@ -19,9 +19,10 @@ function harness(fetch, search = "") {
       "login.hostUnreachable": "无法连接到主机。",
     })[key] ?? key,
     fetch, URL, URLSearchParams,
+    window: { clearTimeout() {} },
     location: { protocol: "https:", host: "example.com", origin: "https://example.com", search,
       replace: (href) => actions.push(["redirect", href]) },
-    state: { connectAttempt: 0, currentSessionId: "session-1" },
+    state: { connectAttempt: 0, currentSessionId: "session-1", projectId: "project-1", lastSessionRefreshAt: Date.now() },
     elements: { tokenInput: { value: "" }, loginStatus: {} },
     closeSocket() { context.state.socket = null; },
     showLogin: () => actions.push(["login"]),
@@ -33,6 +34,7 @@ function harness(fetch, search = "") {
     errorMessage: (error) => error.message,
     loadProjects: async () => actions.push(["projects"]),
     ensureSlashMenu: async () => {},
+    replayServerEvents() {}, loadSessions: async () => {}, retryOutboxForCurrentSession: async () => {},
     restoreSessionAfterReconnect: async (id) => actions.push(["restore", id]),
     rejectPending() {}, handleSocketMessage() {},
     WebSocket: class {
@@ -62,8 +64,7 @@ test("cookie login opens WebSocket without an auth frame, reconnect restores the
   await new Promise((resolve) => setImmediate(resolve));
   assert.ok(actions.some(([action, id]) => action === "restore" && id === "session-1"));
   await context.connect();
-  assert.equal(requests[1].url, "/auth/session");
-  assert.equal(requests[1].options.body, undefined);
+  assert.equal(requests.length, 1);
   const before = actions.length;
   sockets[0].listeners.close();
   assert.equal(actions.length, before, "stale connection must not reconnect");
@@ -95,4 +96,56 @@ test("successful login returns to a same-origin viewer only", async () => {
     await context.connect();
     assert.equal(actions.some(([action]) => action === "redirect"), target.startsWith("/view?"));
   }
+});
+
+
+test("skipped authentication checks an early close for 401 and stops reconnecting", async () => {
+  const h = harness(async () => new Response(null, { status: 401 }));
+  h.context.state.hasAuthenticatedOnce = true;
+  await h.context.connect();
+  await h.sockets[0].listeners.close();
+  assert.equal(h.context.state.reconnectEnabled, false);
+  assert.equal(h.context.state.hasAuthenticatedOnce, false);
+});
+
+test("session renewal runs at six hours and stale 401 responses cannot log out a new connection", async () => {
+  let finish;
+  const h = harness(() => new Promise((resolve) => { finish = resolve; }));
+  h.context.state.lastSessionRefreshAt = 0;
+  const pending = h.context.refreshSession(h.context.state.connectAttempt);
+  h.context.state.connectAttempt++;
+  finish(new Response(null, { status: 401 }));
+  await pending;
+  assert.notEqual(h.context.state.reconnectEnabled, false);
+  let calls = 0;
+  h.context.fetch = async () => { calls++; return new Response("{}"); };
+  h.context.state.lastSessionRefreshAt = Date.now();
+  await h.context.refreshSession(h.context.state.connectAttempt);
+  assert.equal(calls, 0);
+  h.context.state.lastSessionRefreshAt -= 6 * 60 * 60_000;
+  await h.context.refreshSession(h.context.state.connectAttempt);
+  assert.equal(calls, 1);
+});
+
+test("foreground probes deduplicate and reconnect immediately after failure", async () => {
+  const h = harness(async () => new Response("{}"));
+  h.context.state.reconnectEnabled = true;
+  h.context.state.hasAuthenticatedOnce = true;
+  await h.context.connect();
+  h.context.state.connecting = false;
+  h.context.state.lastSocketActivityAt = Date.now() - 5000;
+  let fail;
+  let probes = 0;
+  h.context.request = (type, _fields, timeout) => {
+    assert.equal(type, "connection.ping");
+    assert.equal(timeout, 4000);
+    probes++;
+    return new Promise((_resolve, reject) => { fail = reject; });
+  };
+  const probe = h.context.recoverForegroundConnection();
+  await h.context.recoverForegroundConnection();
+  assert.equal(probes, 1);
+  fail(new Error("timeout"));
+  await probe;
+  assert.equal(h.sockets.length, 2);
 });

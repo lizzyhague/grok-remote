@@ -570,3 +570,51 @@ async function loginCookie(origin: string): Promise<string> {
   assert.equal(response.status, 200);
   return response.headers.get("set-cookie")!.split(";")[0]!;
 }
+for (const wsCompression of [true, false]) {
+  test(`WebSocket compression ${wsCompression} negotiates and transfers large payloads`, { timeout: 5000 }, async (t) => {
+    const { services, turns } = emptyServices();
+    t.after(async () => { await turns.dispose(); services.presence.dispose(); });
+    const name = "project-" + "x".repeat(20_000);
+    services.projects.list = async () => [{ id: "projects/demo", rootId: "projects", name }];
+    const server = new RemoteWebSocketServer({ token: "test-secret-token-value-32chars!!", services, webRoot: WEB_ROOT, wsCompression });
+    const address = await server.listen(0);
+    t.after(() => server.close());
+    const cookie = await loginCookie(`http://${address.host}:${address.port}`);
+    const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, { headers: { cookie } });
+    t.after(() => socket.terminate());
+    await once(socket, "open");
+    assert.equal(socket.extensions.includes("permessage-deflate"), wsCompression);
+    const result = await sendTestRequest(socket, { type: "projects.list", requestId: "list", padding: "x".repeat(5000) }) as { data: { projects: { name: string }[] } };
+    assert.equal(result.data.projects[0]!.name, name);
+  });
+}
+
+for (const reset of ["none", "invalid", "valid", "pong"] as const) {
+  test(`heartbeat tolerates three unanswered probes and resets for ${reset}`, { timeout: 5000 }, async (t) => {
+    const { services, turns } = emptyServices();
+    t.after(async () => { await turns.dispose(); services.presence.dispose(); });
+    const server = new RemoteWebSocketServer({ token: "test-secret-token-value-32chars!!", services,
+      webRoot: WEB_ROOT, heartbeatIntervalMs: 60, heartbeatMaxMissed: 3 });
+    const address = await server.listen(0);
+    t.after(() => server.close());
+    const cookie = await loginCookie(`http://${address.host}:${address.port}`);
+    const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, { headers: { cookie }, autoPong: false });
+    t.after(() => socket.terminate());
+    let probes = 0;
+    socket.on("ping", () => {
+      probes++;
+      if (reset === "invalid") socket.send('{"type":"unknown","requestId":"bad"}');
+      if (probes === 3 && reset === "valid") socket.send('{"type":"connection.ping","requestId":"ok"}');
+      if (probes === 3 && reset === "pong") socket.pong();
+    });
+    await once(socket, "open");
+    await once(socket, "close");
+    assert.equal(probes, reset === "valid" || reset === "pong" ? 6 : 3);
+  });
+}
+
+async function sendTestRequest(socket: WebSocket, request: object): Promise<unknown> {
+  const response = once(socket, "message");
+  socket.send(JSON.stringify(request));
+  return JSON.parse(String((await response)[0]));
+}

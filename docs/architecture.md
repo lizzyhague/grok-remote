@@ -36,6 +36,15 @@ The platform instructions sent to Grok are always English. Attachment display li
 
 ## Sessions and workers
 
+History pages contain up to 20 complete turns with a 512 KiB soft budget after display filtering and
+attachment path redaction; a single oversized turn stays complete. WebSocket compression defaults on
+and can be disabled with `GROK_REMOTE_WS_COMPRESSION`. Heartbeats tolerate three unanswered probes at
+30-second intervals. Returning to the foreground or regaining network access probes stale connections
+and reconnects immediately when needed. Authenticated pages skip the preliminary HTTP session check
+on reconnect and renew the cookie after six hours on a successful connection. Project lists, commands
+and session restoration start together. Restoration preserves the timeline, waits for event catch-up,
+then applies buffered live events with sequence deduplication.
+
 A process starts only when work needs to run. If an accepted message has no worker, the backend starts one; the worker exits when the turn and queue finish. Browsing sessions or history starts no process. A session has at most one worker at a time.
 
 After the backend accepts a message, the page may close while the turn completes and is saved. Reopening resumes the live stream or loads the completed reply.

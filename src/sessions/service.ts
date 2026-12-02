@@ -4,14 +4,13 @@ import path from "node:path";
 import type { ProjectCatalog } from "../projects/catalog.ts";
 import { GrokSessionDisk } from "./disk.ts";
 import type { AttachmentDisplayIndex } from "./attachment-index.ts";
-import { parseActivePromptIndex, parseUpdatesJsonl, redactHistoryTurns } from "./history.ts";
+import { parseActivePromptIndex, parseUpdatesJsonl, redactHistoryTurns, sliceTurnPage } from "./history.ts";
 import {
   SessionLayoutStore,
   type LayoutOrigin,
 } from "./layout-store.ts";
 import { RemoteSessionStore } from "./store.ts";
 import {
-  HISTORY_PAGE_SIZE,
   PENDING_SESSION_PREFIX,
   type SessionPage,
   type SessionSummary,
@@ -238,13 +237,12 @@ export class SessionService {
       const mappings = await this.#attachmentIndex.mappingsFor(sessionId);
       turns = redactHistoryTurns(turns, mappings);
     }
-    const visibleStart = Math.max(0, turns.length - HISTORY_PAGE_SIZE);
+    const page = sliceTurnPage(turns);
     await this.#writeMissingMeta(projectId, sessionId, record);
 
     return {
       session: this.#toSummary(record, projectId, this.#layout.isMarked(sessionId)),
-      tasks: turns.slice(visibleStart),
-      older: turns.slice(0, visibleStart),
+      ...page,
       activeTurnId: null,
       alwaysApprove: meta?.permissionMode === "always-approve",
       lastSeq: await this.#store.lastSeq(sessionId),

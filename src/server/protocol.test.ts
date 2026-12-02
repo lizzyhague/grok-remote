@@ -228,3 +228,8 @@ test("rejects empty, multiline, and oversized session titles", () => {
       error.message === "The session name is too long.",
   );
 });
+
+
+test("parses a lightweight connection ping", () => {
+  assert.deepEqual(parseBrowserRequest('{"type":"connection.ping","requestId":"p"}'), { type: "connection.ping", requestId: "p" });
+});

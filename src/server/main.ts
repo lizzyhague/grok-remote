@@ -27,6 +27,7 @@ import {
 const TRASH_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
 export async function main(): Promise<void> {
+  const wsCompression = readWsCompression(process.env.GROK_REMOTE_WS_COMPRESSION);
   const token = process.env.GROK_REMOTE_TOKEN;
   if (!token || token.length < 32) {
     throw new Error("Set GROK_REMOTE_TOKEN to at least 32 characters.");
@@ -68,6 +69,7 @@ export async function main(): Promise<void> {
   const commands = new CommandRunner(turns, disk, store);
   let cleanupTimer: NodeJS.Timeout | null = null;
   const remote = new RemoteWebSocketServer({
+    wsCompression,
     token,
     fileRoots: buildViewableRoots(projects.fileRoots(), [previewRoot]),
     allowedOrigins: readAllowedOrigins(process.env.GROK_REMOTE_ALLOWED_ORIGINS),
@@ -158,4 +160,13 @@ if (entryPoint && import.meta.url === pathToFileURL(entryPoint).href) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });
+}
+
+export function readWsCompression(source: string | undefined): boolean {
+  if (source === undefined) return true;
+  switch (source.trim().toLowerCase()) {
+    case "1": case "true": case "on": return true;
+    case "0": case "false": case "off": return false;
+    default: throw new Error("GROK_REMOTE_WS_COMPRESSION must be 1/true/on or 0/false/off.");
+  }
 }

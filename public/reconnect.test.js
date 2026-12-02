@@ -67,7 +67,7 @@ function harness() {
     stateGet: (key) => storage.get(key),
     stateSet: (key, value) => storage.set(key, value),
     removeStored: (key) => storage.delete(key),
-    loadProjects: async () => {}, ensureSlashMenu: async () => {},
+    loadProjects: async () => {}, loadSessions: async () => {}, ensureSlashMenu: async () => {},
     rejectPending() {}, handleSocketMessage() {}, scheduleReconnect() {},
     updateControls() {}, renderAttachmentList() {}, updateConversationTitle() {},
     renderSessionList() {}, upsertSession() {}, addApproval() {},
@@ -90,7 +90,7 @@ function harness() {
   });
   context.setLoginStatus = (text) => { context.elements.loginStatus.textContent = text; };
   const names = [
-    "connect", "closeSocket", "showApp", "resetCurrentSession", "setConnectionStatus",
+    "handleSocketMessage", "connect", "requireLogin", "refreshSession", "recoverForegroundConnection", "closeSocket", "showApp", "resetCurrentSession", "setConnectionStatus",
     "restoreSessionAfterReconnect", "applyResumedSessionInPlace", "applyOpenedSession",
     "uploadFiles", "uploadFile", "startUpload", "flushQueuedAttachments", "abortAttachmentUploads",
     "readyAttachments", "attachmentDraftKey", "persistCurrentAttachmentDraft", "loadAttachmentDrafts",
@@ -276,4 +276,43 @@ test("oversized files fail locally even while disconnected", async () => {
   assert.equal(draft.file, null);
   assert.equal(h.requests.length, 0);
   assert.equal(h.uploads.length, 0);
+});
+
+test("parallel recovery buffers live sequences until catch-up finishes and applies each once", async () => {
+  const h = harness();
+  const projects = deferred();
+  const events = deferred();
+  h.context.loadProjects = () => projects.promise;
+  const request = h.context.request;
+  h.context.request = (type, payload) => type === "events.resume" ? events.promise : request(type, payload);
+  await h.context.connect();
+  h.sockets[0].open();
+  await tick();
+  assert.ok(h.requests.some((r) => r.type === "session.resume"));
+  const emit = (event) => h.sockets[0].listeners.message({ data: JSON.stringify({ type: "event", event }) });
+  emit({ type: "message.delta", seq: 8, itemId: "reply", delta: "hello" });
+  assert.equal(h.context.state.lastSeq, 7);
+  assert.equal(h.context.state.connectionReady, false);
+  projects.resolve();
+  await tick();
+  emit({ type: "message.completed", seq: 9, itemId: "reply", text: "hello" });
+  events.resolve({ events: [{ type: "message.delta", seq: 8, itemId: "reply", delta: "hello" },
+    { type: "message.completed", seq: 9, itemId: "reply", text: "hello" }] });
+  await tick();
+  assert.equal(h.context.state.lastSeq, 9);
+  assert.equal(h.context.state.connectionReady, true);
+  assert.equal(h.context.state.assistantStreams.get("reply").target, "hello");
+  assert.equal(h.counters.histories, 0);
+  assert.equal(h.timeline.scrollTop, 420);
+});
+
+test("a project removed during parallel recovery discards the late session result", async () => {
+  const h = harness();
+  h.context.state.projects = [];
+  await h.context.connect();
+  h.sockets[0].open();
+  await tick();
+  assert.equal(h.context.state.currentSessionId, null);
+  assert.equal(h.context.state.connectionReady, true);
+  assert.equal(h.counters.histories, 0);
 });

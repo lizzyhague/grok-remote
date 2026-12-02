@@ -6,6 +6,7 @@ import {
 } from "../attachments/private-paths.ts";
 import {
   MAX_STORED_COMMAND_OUTPUT,
+  HISTORY_PAGE_SIZE,
   type TimelineItem,
   type TurnSnapshot,
   type TurnStatus,
@@ -448,4 +449,22 @@ function nonNegativeInteger(value: unknown): number | null {
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export const HISTORY_PAGE_BYTE_BUDGET = 512 * 1_024;
+
+/** Budget the filtered and redacted public JSON array, keeping an oversized turn whole. */
+export function sliceTurnPage(turns: TurnSnapshot[], maxTurns = HISTORY_PAGE_SIZE, byteBudget = HISTORY_PAGE_BYTE_BUDGET) {
+  if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw new RangeError("Invalid history page limit.");
+  let start = turns.length;
+  let count = 0;
+  let bytes = 2;
+  while (start > 0 && count < maxTurns) {
+    const size = Buffer.byteLength(JSON.stringify(turns[start - 1]), "utf8") + (count ? 1 : 0);
+    if (count && bytes + size > byteBudget) break;
+    bytes += size;
+    count++;
+    start--;
+  }
+  return { tasks: turns.slice(start), older: turns.slice(0, start) };
 }

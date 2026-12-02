@@ -38,6 +38,8 @@ export type RemoteWebSocketServerOptions = {
   services: BrowserConnectionServices;
   fileRoots?: readonly string[];
   heartbeatIntervalMs?: number;
+  heartbeatMaxMissed?: number;
+  wsCompression?: boolean;
   allowedOrigins?: string[];
   webRoot?: string;
   uploads?: Pick<SharedUploadClient, "upload">;
@@ -84,6 +86,7 @@ export class RemoteWebSocketServer {
   readonly #auth: CookieAuth;
   readonly #fileRoots: readonly string[];
   readonly #heartbeatIntervalMs: number;
+  readonly #heartbeatMaxMissed: number;
   readonly #allowedOrigins: ReadonlySet<string>;
   readonly #webRoot: string;
   /** Loaded and fixed at listen(); later frontend worktree changes require a restart. */
@@ -102,6 +105,10 @@ export class RemoteWebSocketServer {
     this.#services = options.services;
     this.#auth = new CookieAuth(options.token);
     this.#fileRoots = options.fileRoots ?? [];
+    this.#heartbeatMaxMissed = options.heartbeatMaxMissed ?? 3;
+    if (!Number.isSafeInteger(this.#heartbeatMaxMissed) || this.#heartbeatMaxMissed < 1) {
+      throw new Error("heartbeatMaxMissed must be a positive safe integer.");
+    }
     this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.#allowedOrigins = new Set(options.allowedOrigins ?? []);
     this.#webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
@@ -115,7 +122,14 @@ export class RemoteWebSocketServer {
     this.#webSockets = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_BROWSER_MESSAGE_BYTES,
-      perMessageDeflate: false,
+      perMessageDeflate: options.wsCompression === false ? false : {
+        threshold: 1_024,
+        zlibDeflateOptions: { level: 3 },
+        zlibInflateOptions: { chunkSize: 10 * 1_024 },
+        clientNoContextTakeover: true,
+        serverNoContextTakeover: true,
+        concurrencyLimit: 10,
+      },
     });
 
     this.#http.on("upgrade", (request, socket, head) => {
@@ -476,16 +490,16 @@ export class RemoteWebSocketServer {
     );
     this.#connections.set(webSocket, connection);
 
-    let responsive = true;
+    let missedHeartbeats = 0;
     webSocket.on("pong", () => {
-      responsive = true;
+      missedHeartbeats = 0;
     });
     const heartbeatTimer = setInterval(() => {
-      if (!responsive) {
+      if (missedHeartbeats >= this.#heartbeatMaxMissed) {
         webSocket.terminate();
         return;
       }
-      responsive = false;
+      missedHeartbeats++;
       webSocket.ping();
     }, this.#heartbeatIntervalMs);
     heartbeatTimer.unref();
@@ -495,7 +509,7 @@ export class RemoteWebSocketServer {
         webSocket.close(1003, "Text messages only");
         return;
       }
-      connection.receiveText(rawDataToString(data));
+      if (connection.receiveText(rawDataToString(data))) missedHeartbeats = 0;
     });
     webSocket.once("close", () => {
       clearInterval(heartbeatTimer);
