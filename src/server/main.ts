@@ -17,6 +17,7 @@ import { resolveSharedUploadSocket } from "../shared-upload/paths.ts";
 import { PresenceTracker } from "./presence.ts";
 import { ProjectTaskLocks } from "./project-locks.ts";
 import { RemoteWebSocketServer } from "./http-server.ts";
+import { normalizeFrameAncestors } from "./frame-ancestors.ts";
 import { buildViewableRoots, ensurePreviewRoot } from "./viewable-roots.ts";
 import { TurnRuntime } from "../turns/runtime.ts";
 import {
@@ -28,6 +29,7 @@ const TRASH_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
 export async function main(): Promise<void> {
   const wsCompression = readWsCompression(process.env.GROK_REMOTE_WS_COMPRESSION);
+  const frameAncestors = readFrameAncestors(process.env.GROK_REMOTE_FRAME_ANCESTORS);
   const token = process.env.GROK_REMOTE_TOKEN;
   if (!token || token.length < 32) {
     throw new Error("Set GROK_REMOTE_TOKEN to at least 32 characters.");
@@ -70,6 +72,7 @@ export async function main(): Promise<void> {
   let cleanupTimer: NodeJS.Timeout | null = null;
   const remote = new RemoteWebSocketServer({
     wsCompression,
+    frameAncestors,
     token,
     fileRoots: buildViewableRoots(projects.fileRoots(), [previewRoot]),
     allowedOrigins: readAllowedOrigins(process.env.GROK_REMOTE_ALLOWED_ORIGINS),
@@ -100,6 +103,11 @@ export async function main(): Promise<void> {
     await turns.dispose();
     presence.dispose();
   }
+}
+
+export function readFrameAncestors(source: string | undefined): string[] {
+  if (!source?.trim()) return [];
+  return normalizeFrameAncestors(source.split(",").map((entry) => entry.trim()));
 }
 
 async function cleanExpiredTrash(sessions: SessionService): Promise<void> {

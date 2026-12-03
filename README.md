@@ -48,6 +48,7 @@ See [`docs/deployment.md`](docs/deployment.md) for general preparation, Linux wi
 | `GROK_REMOTE_TOKEN` | Shared HTTP / WebSocket sign-in credential; at least 32 characters |
 | `GROK_REMOTE_PORT` | Node loopback port; defaults to 3000, but should be explicit in a real deployment |
 | `GROK_REMOTE_ALLOWED_ORIGINS` | Extra allowed origins, comma separated |
+| `GROK_REMOTE_FRAME_ANCESTORS` | Exact HTTP(S) origins allowed to embed the UI, comma separated; unset or empty forbids embedding. No paths, credentials, wildcards or CSP keywords. Invalid values prevent startup; restart after changing. |
 | `GROK_REMOTE_PROJECTS_CONFIG` | Project allowlist path |
 | `GROK_BIN` | `grok` executable; found on `PATH` by default |
 | `GROK_HOME` | Optional Grok data and session directory; defaults to `~/.grok` |

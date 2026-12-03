@@ -42,6 +42,7 @@
 | `GROK_REMOTE_TOKEN` | HTTP / WebSocket 共用的登录凭据，至少 32 个字符 |
 | `GROK_REMOTE_PORT` | Node 回环端口；未设置时程序默认 3000，正式部署建议显式设置 |
 | `GROK_REMOTE_ALLOWED_ORIGINS` | 额外允许的 Origin，逗号分隔 |
+| `GROK_REMOTE_FRAME_ANCESTORS` | 允许嵌入界面的精确 HTTP(S) 来源，逗号分隔；未设置或为空时禁止嵌入。不接受路径、凭据、通配符或 CSP 关键字。非法值阻止启动，修改后需重启。 |
 | `GROK_REMOTE_PROJECTS_CONFIG` | 项目白名单文件路径 |
 | `GROK_BIN` | `grok` 可执行文件；默认从 `PATH` 查找 |
 | `GROK_HOME` | 可选。Grok 的数据和会话目录；默认 `~/.grok` |

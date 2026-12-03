@@ -17,6 +17,7 @@ import {
 
 import { CookieAuth, secretsEqual } from "./auth.ts";
 import { openViewableFile } from "./files.ts";
+import { normalizeFrameAncestors } from "./frame-ancestors.ts";
 import type { SharedUploadClient } from "../shared-upload/client.ts";
 import { MAX_UPLOAD_BYTES, SharedUploadError } from "../shared-upload/types.ts";
 import { localizeKnownText } from "../shared/local-text.ts";
@@ -41,6 +42,7 @@ export type RemoteWebSocketServerOptions = {
   heartbeatMaxMissed?: number;
   wsCompression?: boolean;
   allowedOrigins?: string[];
+  frameAncestors?: readonly string[];
   webRoot?: string;
   uploads?: Pick<SharedUploadClient, "upload">;
 };
@@ -88,6 +90,7 @@ export class RemoteWebSocketServer {
   readonly #heartbeatIntervalMs: number;
   readonly #heartbeatMaxMissed: number;
   readonly #allowedOrigins: ReadonlySet<string>;
+  readonly #frameAncestors: string;
   readonly #webRoot: string;
   /** Loaded and fixed at listen(); later frontend worktree changes require a restart. */
   #webAssets: WebAssets | null = null;
@@ -111,6 +114,8 @@ export class RemoteWebSocketServer {
     }
     this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.#allowedOrigins = new Set(options.allowedOrigins ?? []);
+    const frameAncestors = normalizeFrameAncestors(options.frameAncestors ?? []);
+    this.#frameAncestors = frameAncestors.length ? frameAncestors.join(" ") : "'none'";
     this.#webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
     this.#uploads = options.uploads;
     this.#http = createServer((request, response) => {
@@ -388,7 +393,7 @@ export class RemoteWebSocketServer {
         "script-src 'self'",
         "object-src 'none'",
         "base-uri 'none'",
-        "frame-ancestors 'none'",
+        `frame-ancestors ${this.#frameAncestors}`,
       ].join("; "),
       "x-content-type-options": "nosniff",
       ...(pathname === "/sw.js" ? { "service-worker-allowed": "/" } : {}),

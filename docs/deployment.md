@@ -46,10 +46,13 @@ Direct child directories become selectable projects. Set at least these values i
 | `GROK_REMOTE_TOKEN` | Random value generated above, at least 32 characters |
 | `GROK_REMOTE_PORT` | Unused loopback port; defaults to 3000 |
 | `GROK_REMOTE_WS_COMPRESSION` | WebSocket compression, enabled by default; accepts `1`/`true`/`on` or `0`/`false`/`off`. Invalid values prevent startup. |
+| `GROK_REMOTE_FRAME_ANCESTORS` | Exact HTTP(S) origins allowed to embed Grok Remote, comma-separated; unset or empty forbids embedding. No paths, credentials, wildcards or CSP keywords. Invalid values stop startup. Restart after changing. |
 | `GROK_REMOTE_PROJECTS_CONFIG` | Absolute path to `config/projects.json` |
 | `GROK_BIN` | Absolute path returned by `command -v grok` |
 
 Usually leave `GROK_REMOTE_ALLOWED_ORIGINS` empty. Set complete origins only when the reverse proxy does not preserve `Host` or `X-Forwarded-Host`.
+
+To embed Grok Remote in a trusted shell, set a deployment-local value such as `GROK_REMOTE_FRAME_ANCESTORS=https://shell.example.com:9443`. Use origins only, without even a trailing slash; multiple origins may be separated by commas and surrounding spaces. Hosts and default ports are normalized and duplicates removed. This setting changes the static pages' CSP `frame-ancestors` directive only; login/API/WebSocket Origin checks and the `/raw` file sandbox remain unchanged. Only allow shell origins you control: pages served from those origins can frame the signed-in UI. Keep real deployment values out of Git.
 
 ## 3a. Linux with systemd
 

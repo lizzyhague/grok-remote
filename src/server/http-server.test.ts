@@ -103,6 +103,64 @@ test("serves health and authenticated WebSocket only on loopback", async () => {
   }
 });
 
+test("static pages default to no embedding and accept configured frame ancestors", async (t) => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "grok-frame-policy-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const note = path.join(root, "note.md");
+  await writeFile(note, "# Note");
+  for (const frameAncestors of [undefined, [], ["https://SHELL.example.com:443", "https://shell.example.com", "http://localhost:8080"]]) {
+    const harness = emptyServices();
+    const server = new RemoteWebSocketServer({
+      webRoot: WEB_ROOT, token: "test-secret-token-value-32chars!!", services: harness.services, fileRoots: [root],
+      ...(frameAncestors ? { frameAncestors } : {}),
+    });
+    try {
+      const address = await server.listen(0);
+      const base = `http://${address.host}:${address.port}`;
+      const expected = frameAncestors?.length
+        ? "frame-ancestors https://shell.example.com http://localhost:8080"
+        : "frame-ancestors 'none'";
+      for (const method of ["GET", "HEAD"]) {
+        for (const resource of ["/", "/view", "/app.js"]) {
+          const response = await fetch(`${base}${resource}`, { method });
+          assert.equal(response.status, 200);
+          const directives = response.headers.get("content-security-policy")!.split("; ");
+          assert.ok(directives.includes(expected));
+          assert.ok(directives.includes("script-src 'self'"));
+          assert.ok(directives.includes("object-src 'none'"));
+        }
+      }
+      const cookie = await loginCookie(base);
+      const raw = await fetch(`${base}/raw?${new URLSearchParams({ path: note })}`, { headers: { cookie } });
+      assert.equal(raw.status, 200);
+      assert.equal(raw.headers.get("content-security-policy"), "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+      if (frameAncestors?.length) {
+        const login = await fetch(`${base}/auth/login`, {
+          method: "POST", headers: { origin: "https://shell.example.com", "content-type": "application/json" },
+          body: JSON.stringify({ token: "test-secret-token-value-32chars!!" }),
+        });
+        assert.equal(login.status, 403);
+        const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, { headers: { cookie, origin: "https://shell.example.com" } });
+        await assert.rejects(withTimeout(once(socket, "open"), "rejecting frame origin for WebSocket"), /403/u);
+      }
+    } finally {
+      await server.close();
+      await harness.turns.dispose();
+      harness.services.presence.dispose();
+    }
+  }
+});
+
+test("RemoteWebSocketServer validates frame ancestors before opening listeners", async (t) => {
+  const harness = emptyServices();
+  t.after(async () => { await harness.turns.dispose(); harness.services.presence.dispose(); });
+  for (const origin of ["*", "https://*.example.com", "https://%2a.example.com", "https://shell.example.com/path", "https://shell.example.com;", "https://shell.example.com\r\nX-Test: injected"]) {
+    assert.throws(() => new RemoteWebSocketServer({
+      token: "test-secret-token-value-32chars!!", services: harness.services, frameAncestors: [origin],
+    }), /GROK_REMOTE_FRAME_ANCESTORS/u);
+  }
+});
+
 test("only accepts WebSocket upgrades from its own page", async () => {
   const harness = emptyServices();
   const { services } = harness;
