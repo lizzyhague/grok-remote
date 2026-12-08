@@ -1,5 +1,7 @@
-import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { CommandRunner } from "../commands/runner.ts";
@@ -38,7 +40,7 @@ export async function main(): Promise<void> {
   const configPath = process.env.GROK_REMOTE_PROJECTS_CONFIG ??
     path.resolve("config/projects.json");
   const grokBin = process.env.GROK_BIN?.trim() || "grok";
-  await assertGrokBin(grokBin);
+  if (!await checkGrokBin(grokBin)) return;
 
   const projects = await ProjectCatalog.fromConfigFile(configPath);
   const previewRoot = await ensurePreviewRoot();
@@ -120,15 +122,27 @@ async function cleanExpiredTrash(sessions: SessionService): Promise<void> {
   }
 }
 
-async function assertGrokBin(grokBin: string): Promise<void> {
-  if (grokBin.includes("/") || grokBin.includes("\\")) {
+/** Preserve command-name startup; only explicit CLI paths are checked before serving. */
+export async function checkGrokBin(
+  grokBin: string,
+  options: { wait?: () => Promise<void>; warn?: (message: string) => void } = {},
+): Promise<boolean> {
+  if (!grokBin.includes("/") && !grokBin.includes("\\")) return true;
+  const wait = options.wait ?? (() => delay(1_000));
+  const warn = options.warn ?? console.warn;
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      await access(grokBin);
-      return;
-    } catch {
-      throw new Error(`GROK_BIN was not found: ${grokBin}`);
+      if (!(await stat(grokBin)).isFile()) throw new Error(`Not a regular file: ${grokBin}`);
+      await access(grokBin, constants.X_OK);
+      return true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warn(`Grok CLI check ${attempt}/3 failed (GROK_BIN=${JSON.stringify(grokBin)}): ${reason}`);
     }
+    if (attempt < 3) await wait();
   }
+  warn(`Grok CLI is unavailable (GROK_BIN=${JSON.stringify(grokBin)}); stopping with exit code 0 to avoid repeated restarts. Install it or correct GROK_BIN, then restart the service.`);
+  return false;
 }
 
 function readAllowedOrigins(source: string | undefined): string[] {

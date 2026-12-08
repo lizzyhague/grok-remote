@@ -50,6 +50,8 @@ Direct child directories become selectable projects. Set at least these values i
 | `GROK_REMOTE_PROJECTS_CONFIG` | Absolute path to `config/projects.json` |
 | `GROK_BIN` | Absolute path returned by `command -v grok` |
 
+When `GROK_BIN` contains a path, startup checks that it is a regular, executable file. If the file is missing or unusable, the service retries three times, one second apart, logs the path and reason to stderr, then stops with exit code `0` to avoid repeated restarts under the supplied process-manager policies. Install Grok or correct `GROK_BIN`, then restart the service. A bare command name (including the default `grok`) keeps its existing behavior: it is resolved only when needed, and is not checked at startup. Invalid configuration still fails startup.
+
 Usually leave `GROK_REMOTE_ALLOWED_ORIGINS` empty. Set complete origins only when the reverse proxy does not preserve `Host` or `X-Forwarded-Host`.
 
 To embed Grok Remote in a trusted shell, set a deployment-local value such as `GROK_REMOTE_FRAME_ANCESTORS=https://shell.example.com:9443`. Use origins only, without even a trailing slash; multiple origins may be separated by commas and surrounding spaces. Hosts and default ports are normalized and duplicates removed. This setting changes the static pages' CSP `frame-ancestors` directive only; login/API/WebSocket Origin checks and the `/raw` file sandbox remain unchanged. Only allow shell origins you control: pages served from those origins can frame the signed-in UI. Keep real deployment values out of Git.

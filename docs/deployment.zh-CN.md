@@ -55,6 +55,8 @@ openssl rand -hex 32
 | `GROK_REMOTE_PROJECTS_CONFIG` | `config/projects.json` 的绝对路径 |
 | `GROK_BIN` | `command -v grok` 返回的绝对路径 |
 
+`GROK_BIN` 写为路径时，启动会检查它是否为普通文件且可执行。文件不存在或不可用时，最多检查三次，间隔一秒；每次向标准错误输出写明路径和原因，最终以退出码 `0` 停止，避免在所提供的进程管理器重启策略下反复重启。安装 Grok 或修正 `GROK_BIN` 后，重启服务即可恢复。纯命令名（包括默认的 `grok`）保持原有行为，仅在实际使用时查找，启动时不检查。配置错误仍会导致启动失败。
+
 `GROK_REMOTE_ALLOWED_ORIGINS` 通常留空；只有反向代理不保留 `Host` /
 `X-Forwarded-Host` 时才填完整 Origin。
 
