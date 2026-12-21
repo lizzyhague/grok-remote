@@ -156,6 +156,7 @@ const state = {
   sessionLoading: false,
   navigationBusy: false,
   sessionLoadGeneration: 0,
+  historyGeneration: 0,
   currentSessionId: null,
   sessionTitle: "",
   lastSeq: 0,
@@ -1357,6 +1358,8 @@ function resetCurrentSession() {
 
 function renderHistory(tasks, hasOlder) {
   clearTimeline();
+  elements.loadOlderButton.disabled = false;
+  elements.loadOlderButton.textContent = t("timeline.loadOlder");
   elements.timeline.append(elements.historyLoader);
   elements.historyLoader.hidden = !hasOlder;
   const rendered = renderTasks(tasks);
@@ -1387,34 +1390,61 @@ function renderTasks(tasks) {
   return rendered;
 }
 
+function preserveHistoryPosition(change) {
+  const timeline = elements.timeline;
+  const bounds = timeline.getBoundingClientRect();
+  const scrollTop = timeline.scrollTop;
+  const anchor = [...timeline.children].find((node) => {
+    if (node === elements.historyLoader) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom;
+  });
+  const offset = anchor ? anchor.getBoundingClientRect().top - bounds.top : 0;
+  try {
+    change();
+  } finally {
+    // Measure the remaining displacement after any browser scroll anchoring.
+    const top = anchor?.parentElement === timeline
+      ? timeline.scrollTop + anchor.getBoundingClientRect().top - timeline.getBoundingClientRect().top - offset
+      : scrollTop;
+    timeline.scrollTo({ top, behavior: "instant" });
+  }
+}
+
 async function loadOlderHistory() {
   if (!state.currentSessionId || elements.loadOlderButton.disabled) return;
+  const projectId = state.projectId;
   const sessionId = state.currentSessionId;
   const socket = state.socket;
-  const oldHeight = elements.timeline.scrollHeight;
-  const oldTop = elements.timeline.scrollTop;
-  const existingNodes = new Set(elements.timeline.children);
-  elements.loadOlderButton.disabled = true;
-  elements.loadOlderButton.textContent = t("timeline.loadingOlder");
+  const generation = state.historyGeneration;
+  const valid = () => state.socket === socket && projectId === state.projectId &&
+    sessionId === state.currentSessionId && generation === state.historyGeneration;
+  preserveHistoryPosition(() => {
+    elements.loadOlderButton.disabled = true;
+    elements.loadOlderButton.textContent = t("timeline.loadingOlder");
+  });
   try {
     const data = await request("history.older");
-    if (state.socket !== socket || sessionId !== state.currentSessionId) return;
-    renderTasks(Array.isArray(data?.tasks) ? data.tasks : []);
-    const addedNodes = [...elements.timeline.children]
-      .filter((node) => !existingNodes.has(node));
-    let anchor = elements.historyLoader;
-    for (const node of addedNodes) {
-      anchor.after(node);
-      anchor = node;
-    }
-    elements.historyLoader.hidden = data?.hasOlder !== true;
-    elements.timeline.scrollTop = oldTop + (elements.timeline.scrollHeight - oldHeight);
+    if (!valid()) return;
+    preserveHistoryPosition(() => {
+      const existingNodes = new Set(elements.timeline.children);
+      renderTasks(Array.isArray(data?.tasks) ? data.tasks : []);
+      const addedNodes = [...elements.timeline.children]
+        .filter((node) => !existingNodes.has(node));
+      let anchor = elements.historyLoader;
+      for (const node of addedNodes) {
+        anchor.after(node);
+        anchor = node;
+      }
+      elements.historyLoader.hidden = data?.hasOlder !== true;
+    });
   } catch (error) {
-    if (state.socket !== socket || sessionId !== state.currentSessionId) return;
-    showNotice(errorMessage(error), TEMPORARY_ERROR);
+    if (valid()) showNotice(errorMessage(error), TEMPORARY_ERROR);
   } finally {
-    elements.loadOlderButton.disabled = false;
-    elements.loadOlderButton.textContent = t("timeline.loadOlder");
+    if (valid()) preserveHistoryPosition(() => {
+      elements.loadOlderButton.disabled = false;
+      elements.loadOlderButton.textContent = t("timeline.loadOlder");
+    });
   }
 }
 
@@ -2553,6 +2583,7 @@ function selectDisplayTimezone() {
 }
 
 function clearTimeline() {
+  state.historyGeneration++;
   for (const stream of state.assistantStreams.values()) {
     if (stream.frame !== null) cancelAnimationFrame(stream.frame);
   }
