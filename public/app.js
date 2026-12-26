@@ -1,4 +1,5 @@
-import { renderMarkdown, sanitizeHref } from "./markdown.js";
+import { relabelDeliveryCards } from "./delivery-card.js";
+import { findDeliveryLinks, renderMarkdown, sanitizeHref } from "./markdown.js";
 import { createConfirmDialog } from "./confirm-dialog.js";
 import { createNoticeController } from "./notice.js";
 import { createSelectionBar, trashRemainingText } from "./selection-bar.js";
@@ -194,6 +195,9 @@ const state = {
   pendingAttachments: [],
   attachmentUploads: new Map(),
   assistantStreams: new Map(),
+  assistantMessages: new Map(),
+  pendingDeliveryItems: new Set(),
+  deferredDeliveries: new Map(),
   liveAssistant: null,
   commands: new Map(),
   slashMenu: null,
@@ -831,6 +835,7 @@ async function applyResumedSessionInPlace(opened) {
   const data = await request("events.resume", { afterSeq: missedAfterSeq });
   if (state.socket !== socket || state.currentSessionId !== sessionId) return;
   replayServerEvents(data?.events ?? [], true);
+  if (!state.taskRunning) settlePendingDeliveries();
   updateControls();
   renderSessionList();
 }
@@ -1385,7 +1390,7 @@ function renderHistory(tasks, hasOlder) {
   elements.loadOlderButton.textContent = t("timeline.loadOlder");
   elements.timeline.append(elements.historyLoader);
   elements.historyLoader.hidden = !hasOlder;
-  const rendered = renderTasks(tasks);
+  const rendered = renderTasks(tasks, { pendingLastTurn: state.taskRunning });
   if (rendered === 0 && !hasOlder) {
     showEmpty("empty.newSession");
   } else {
@@ -1393,12 +1398,17 @@ function renderHistory(tasks, hasOlder) {
   }
 }
 
-function renderTasks(tasks) {
+function renderTasks(tasks, { pendingLastTurn = false } = {}) {
   let rendered = 0;
   for (const task of tasks) {
     for (const item of task.items ?? []) {
       if (item.type === "message") {
-        addMessage(item.role, item.text, item.id, false);
+        addMessage(item.role, item.text, item.id, false, {
+          deliveries: item.deliveries,
+          pendingDeliveries: pendingLastTurn && task === tasks.at(-1) && item.deliveries === undefined,
+          history: true,
+          historyKey: task.id ? JSON.stringify([task.id, item.id]) : item.id,
+        });
         rendered += 1;
       } else if (item.type === "note") {
         addTaskNote(item.text);
@@ -1812,6 +1822,8 @@ function handleServerEvent(event) {
       break;
     case "session.rewound":
       state.taskRunning = false;
+      settlePendingDeliveries();
+      state.deferredDeliveries.clear();
       hideThinking();
       if (state.currentSessionId) {
         void reloadAfterRewind(state.currentSessionId, event.promptText);
@@ -1847,6 +1859,9 @@ function handleServerEvent(event) {
       break;
     case "message.completed":
       completeAssistant(event.itemId, event.text ?? "");
+      break;
+    case "message.updated":
+      updateAssistantDeliveries(event);
       break;
     case "command.started":
       sealAssistantStreams();
@@ -1895,9 +1910,7 @@ function handleServerEvent(event) {
         if (event.status !== "completed") {
           addTaskNote(localize(event.reason, t(event.status === "interrupted" ? "task.interrupted" : "task.failed")));
         }
-        for (const stream of state.assistantStreams.values()) {
-          if (!stream.markdownRendered && stream.target) completeAssistant(stream.itemId, stream.target);
-        }
+        settlePendingDeliveries();
       }
       updateControls();
       break;
@@ -1906,9 +1919,20 @@ function handleServerEvent(event) {
   }
 }
 
-function addMessage(role, text, id, buffered) {
+function addMessage(role, text, id, buffered, options = {}) {
   hideEmpty();
-  const element = createMessageElement(role, text, id, buffered);
+  if (role === "assistant" && state.deferredDeliveries.has(id)) {
+    options = { ...options, deliveries: state.deferredDeliveries.get(id), pendingDeliveries: false };
+  }
+  const element = createMessageElement(role, text, id, buffered, options);
+  if (role === "assistant") {
+    // Native history may reuse generated message IDs in different turns.
+    const key = options.historyKey ?? id;
+    state.assistantMessages.set(key, { element, text, deliveries: options.deliveries,
+      pendingDeliveries: options.pendingDeliveries === true, history: options.history === true });
+    if (!buffered && options.pendingDeliveries && findDeliveryLinks(text).length) state.pendingDeliveryItems.add(key);
+    if (!buffered) state.deferredDeliveries.delete(id);
+  }
   appendToTimeline(element);
   if (role === "assistant" && buffered) {
     state.assistantStreams.set(id, {
@@ -1920,13 +1944,14 @@ function addMessage(role, text, id, buffered) {
       completed: false,
       markdownRendered: false,
       frame: null,
+      deliveries: options.deliveries,
     });
   }
   scrollToBottom(false);
   return element;
 }
 
-function createMessageElement(role, text, id, buffered) {
+function createMessageElement(role, text, id, buffered, options = {}) {
   const article = document.createElement("article");
   article.className = `message ${role}`;
   article.dataset.itemId = id ?? "";
@@ -1936,7 +1961,7 @@ function createMessageElement(role, text, id, buffered) {
     span.textContent = text;
     article.append(span);
   } else {
-    article.append(renderMarkdown(text));
+    article.append(renderMarkdown(text, document, role === "assistant" ? options : {}));
   }
   return article;
 }
@@ -1992,11 +2017,19 @@ function completeAssistant(itemId, text) {
 }
 
 function finishAssistant(stream) {
+  if (stream.frame !== null) cancelAnimationFrame(stream.frame);
+  stream.frame = null;
   stream.completed = true;
   stream.shown = stream.target;
   stream.element.classList.remove("pending");
   if (stream.target) {
-    stream.element.replaceChildren(renderMarkdown(stream.target));
+    const record = state.assistantMessages.get(stream.itemId) ?? { element: stream.element };
+    record.text = stream.target;
+    record.deliveries = state.deferredDeliveries.get(stream.itemId) ?? stream.deliveries ?? record.deliveries;
+    stream.deliveries = record.deliveries;
+    state.assistantMessages.set(stream.itemId, record);
+    renderAssistantMessage(stream.itemId, record, record.deliveries === undefined && state.taskRunning);
+    state.deferredDeliveries.delete(stream.itemId);
     stream.markdownRendered = true;
     stream.textElement = null;
   }
@@ -2042,6 +2075,61 @@ function animateAssistant(stream) {
   stream.textElement.textContent = stream.shown;
   if (stickToBottom) scrollToBottom(false);
   scheduleAssistantFrame(stream);
+}
+
+/** Keep delivery state separate from typing so late animation frames cannot replace cards. */
+function renderAssistantMessage(itemId, record, pendingDeliveries) {
+  record.element.replaceChildren(renderMarkdown(record.text, document, {
+    deliveries: record.deliveries ?? [], pendingDeliveries,
+  }));
+  record.pendingDeliveries = pendingDeliveries;
+  if (pendingDeliveries && findDeliveryLinks(record.text).length) state.pendingDeliveryItems.add(itemId);
+  else state.pendingDeliveryItems.delete(itemId);
+}
+
+function updateAssistantDeliveries(event) {
+  if (typeof event.itemId !== "string" || !event.itemId || !Array.isArray(event.deliveries)) return;
+  const stickToBottom = isNearBottom();
+  preserveHistoryPosition(() => {
+    const stream = state.assistantStreams.get(event.itemId);
+    const record = state.assistantMessages.get(event.itemId);
+    if (stream) {
+      stream.deliveries = event.deliveries;
+      finishAssistant(stream);
+    } else if (record) {
+      record.deliveries = event.deliveries;
+      renderAssistantMessage(event.itemId, record, false);
+    } else state.deferredDeliveries.set(event.itemId, event.deliveries);
+    // Native history and the live stream use different item IDs. Update waiting history by path as well.
+    for (const itemId of [...state.pendingDeliveryItems]) {
+      const history = state.assistantMessages.get(itemId);
+      if (!history?.history) continue;
+      const paths = new Set(findDeliveryLinks(history.text).map((link) => link.path));
+      const matched = event.deliveries.filter((delivery) => paths.has(delivery.path));
+      if (!matched.length) continue;
+      const merged = new Map((history.deliveries ?? []).map((delivery) => [delivery.path, delivery]));
+      for (const delivery of matched) merged.set(delivery.path, delivery);
+      history.deliveries = [...merged.values()];
+      renderAssistantMessage(itemId, history, state.taskRunning && [...paths].some((path) => !merged.has(path)));
+    }
+  });
+  state.pendingDeliveryItems.delete(event.itemId);
+  if (stickToBottom && !state.replayingEvents) scrollToBottom(true);
+}
+
+function settlePendingDeliveries() {
+  const stickToBottom = isNearBottom();
+  preserveHistoryPosition(() => {
+    for (const stream of state.assistantStreams.values()) {
+      if (!stream.markdownRendered && stream.target) finishAssistant(stream);
+    }
+    for (const itemId of state.pendingDeliveryItems) {
+      const record = state.assistantMessages.get(itemId);
+      if (record) renderAssistantMessage(itemId, record, false);
+    }
+    state.pendingDeliveryItems.clear();
+  });
+  if (stickToBottom && !state.replayingEvents) scrollToBottom(true);
 }
 
 function startCommand(event) {
@@ -2611,6 +2699,9 @@ function clearTimeline() {
     if (stream.frame !== null) cancelAnimationFrame(stream.frame);
   }
   state.assistantStreams.clear();
+  state.assistantMessages?.clear();
+  state.pendingDeliveryItems?.clear();
+  state.deferredDeliveries?.clear();
   state.pendingUserMessages.clear();
   state.liveAssistant = null;
   state.commands.clear();
@@ -2696,6 +2787,7 @@ function labelScriptedText() {
  * its language; new content, and a session opened again, use the new one.
  */
 function relabelInterface() {
+  relabelDeliveryCards(elements.timeline);
   for (const element of document.querySelectorAll("[data-text-key]")) {
     element.textContent = t(element.dataset.textKey);
   }

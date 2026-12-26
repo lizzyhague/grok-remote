@@ -35,6 +35,7 @@ function harness() {
       connectAttempt: 0, socket: null, connectionReady: false, replayingEvents: false,
       currentSessionId: "session-1", projectId: "project-1", lastSeq: 7,
       pendingAttachments: [], attachmentUploads: new Map(), assistantStreams: new Map(),
+      assistantMessages: new Map(), pendingDeliveryItems: new Set(), deferredDeliveries: new Map(),
       pendingUserMessages: new Map(), commands: new Map(), liveAssistant: null,
     },
     elements: {
@@ -77,6 +78,9 @@ function harness() {
     renderHistory() { counters.histories++; }, retryOutboxForCurrentSession: async () => {},
     errorMessage: (error) => error.message,
     hideThinking() {}, hideEmpty() {},
+    document: {},
+    findDeliveryLinks: () => [],
+    preserveHistoryPosition: (change) => change(),
     renderMarkdown: (text) => ({ text }),
     requestAnimationFrame: (callback) => { const id = ++nextId; frames.set(id, callback); return id; },
     cancelAnimationFrame: (id) => frames.delete(id),
@@ -96,7 +100,7 @@ function harness() {
     "readyAttachments", "attachmentDraftKey", "persistCurrentAttachmentDraft", "loadAttachmentDrafts",
     "loadAttachmentDraftForCurrentSession", "publicAttachments", "replayServerEvents",
     "handleServerEvent", "appendAssistantDelta", "completeAssistant", "finishAssistant",
-    "scheduleAssistantFrame", "isNearBottom", "scrollToBottom",
+    "scheduleAssistantFrame", "renderAssistantMessage", "updateAssistantDeliveries", "settlePendingDeliveries", "isNearBottom", "scrollToBottom",
   ];
   for (const name of names) {
     const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, "m"));

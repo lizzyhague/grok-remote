@@ -159,3 +159,39 @@ test("parses only a single nonempty, well-encoded delivery path", () => {
     "/deliver/?path=/a", "https://example.com/deliver?path=/a", "//example.com/deliver?path=/a",
     "/view?path=/a", "/deliver?pa%th=/a"]) assert.equal(parseDeliveryHref(href), null, String(href));
 });
+
+
+const delivery = { path: "/example/report.pdf", name: "report.pdf", status: "available",
+  attachmentId: "11111111-1111-4111-8111-111111111111", size: 1024, expiresAtMs: Date.UTC(2100, 0, 1) };
+const deliveryLink = "[report](/deliver?path=%2Fexample%2Freport.pdf)";
+function nodes(root, predicate) { return [root, ...(root.children ?? []).flatMap((child) => nodes(child, predicate))].filter(predicate); }
+
+test("replaces delivery links throughout Markdown blocks and nested inline formatting", () => {
+  const doc = createRecordingDocument(null, () => {});
+  const source = [`# ${deliveryLink}`, deliveryLink, `> ${deliveryLink}`, `- ${deliveryLink}`,
+    `| File |\n| --- |\n| ${deliveryLink} |`, `**${deliveryLink}** and *${deliveryLink}*`].join("\n\n");
+  const root = renderMarkdown(source, doc, { deliveries: [delivery] });
+  assert.equal(nodes(root, (node) => node.className === "delivery-card").length, 7);
+  assert.equal(nodes(root, (node) => node.tagName === "A").length, 0);
+});
+
+test("prepares unmatched links only when requested and keeps existing results in a mixed reply", () => {
+  const doc = createRecordingDocument(null, () => {});
+  const unmatched = "[other](/deliver?path=%2Fexample%2Farchive.zip)";
+  const root = renderMarkdown(`${deliveryLink} ${unmatched}`, doc, { deliveries: [delivery], pendingDeliveries: true });
+  const cards = nodes(root, (node) => node.className === "delivery-card");
+  assert.deepEqual(cards.map((card) => card.dataset.state), ["available", "pending"]);
+  assert.equal(nodes(cards[1], (node) => node.className === "delivery-name")[0].textContent, "archive.zip");
+  assert.equal(nodes(cards[1], (node) => node.tagName === "BUTTON" || node.tagName === "A").length, 0);
+  for (const options of [{}, { deliveries: [{ ...delivery, path: "/example/different.pdf" }] }]) {
+    assert.equal(nodes(renderMarkdown(deliveryLink, doc, options), (node) => node.tagName === "A").length, 1);
+  }
+});
+
+test("delivery rendering preserves code, image links and ordinary links even while pending", () => {
+  const doc = createRecordingDocument(null, () => {});
+  const source = `\`${deliveryLink}\`\n\n\`\`\`md\n${deliveryLink}\n\`\`\`\n\n!${deliveryLink} [site](https://example.com)`;
+  const root = renderMarkdown(source, doc, { deliveries: [delivery], pendingDeliveries: true });
+  assert.equal(nodes(root, (node) => node.className === "delivery-card").length, 0);
+  assert.equal(nodes(root, (node) => node.tagName === "A").length, 2);
+});
