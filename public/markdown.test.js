@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import "./i18n.test-support.js";
-import { parseMarkdown, renderMarkdown, sanitizeHref, tokenizeInline } from "./markdown.js";
+import { parseDeliveryHref, findDeliveryLinks, parseMarkdown, renderMarkdown, sanitizeHref, tokenizeInline } from "./markdown.js";
 
 test("parses common chat markdown including tables", () => {
   const blocks = parseMarkdown(`
@@ -135,3 +135,27 @@ function createRecordingDocument(clipboard, setTimeout) {
     },
   };
 }
+
+test("extracts delivery links through markdown blocks and inline nesting, excluding code and images", () => {
+  const link = (name) => `[${name}](/deliver?path=%2F${name})`;
+  const source = [link("paragraph"), `# ${link("heading")}`, `> ${link("quote")}`,
+    `- ${link("list")}`, `**${link("strong")}** and *${link("emphasis")}*`,
+    `| ${link("header")} | other |\n| --- | --- |\n| ${link("cell")} | text |`,
+    `\`${link("inline-code")}\``, `\`\`\`\n${link("fenced-code")}\n\`\`\``,
+    `![image](/deliver?path=%2Fimage)`, "[ordinary](/view?path=%2Fordinary)",
+  ].join("\n\n");
+  const names = ["paragraph", "heading", "quote", "list", "strong", "emphasis", "header", "cell"];
+  assert.deepEqual(findDeliveryLinks(source), names.map((name) => ({
+    href: `/deliver?path=%2F${name}`, path: `/${name}`,
+  })));
+});
+
+
+test("parses only a single nonempty, well-encoded delivery path", () => {
+  assert.equal(parseDeliveryHref("/deliver?path=%2Fexample%2F%E6%8A%A5%E5%91%8A.pdf"), "/example/报告.pdf");
+  assert.equal(parseDeliveryHref("/deliver?path=%2Fa+b%26c"), "/a b&c");
+  for (const href of [null, "", "/deliver", "/deliver?path=", "/deliver?other=1", "/deliver?path=/a&path=/b",
+    "/deliver?path=/a&other=1", "/deliver?path=%", "/deliver?path=%FF", "/deliver?path=%C3%28",
+    "/deliver/?path=/a", "https://example.com/deliver?path=/a", "//example.com/deliver?path=/a",
+    "/view?path=/a", "/deliver?pa%th=/a"]) assert.equal(parseDeliveryHref(href), null, String(href));
+});

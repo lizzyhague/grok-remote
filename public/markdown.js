@@ -5,6 +5,48 @@ export function parseMarkdown(source) {
   return parseBlocks(String(source ?? "").replace(/\r\n?/g, "\n").split("\n"));
 }
 
+/** Accept only a root-relative delivery marker with one well-formed, nonempty path parameter. */
+export function parseDeliveryHref(href) {
+  if (typeof href !== "string" || !href.startsWith("/deliver?") || /[\u0000-\u0020\u007f]/u.test(href)) return null;
+  try {
+    const url = new URL(href, "http://grok-remote.local");
+    if (url.pathname !== "/deliver") return null;
+    const entries = [...url.searchParams];
+    if (entries.length !== 1 || entries[0][0] !== "path") return null;
+    const query = url.search.slice(1);
+    const value = decodeURIComponent(query.slice(query.indexOf("=") + 1).replace(/\+/gu, " "));
+    return value || null;
+  } catch { return null; }
+}
+
+export function findDeliveryLinks(source) {
+  const links = [];
+  const inline = (text) => {
+    const visit = (tokens) => {
+      for (const token of tokens) {
+        if (token.type === "link") {
+          const path = parseDeliveryHref(token.href);
+          if (path !== null) links.push({ href: token.href, path });
+        } else if (token.children) visit(token.children);
+      }
+    };
+    visit(tokenizeInline(text));
+  };
+  const blocks = (items) => {
+    for (const block of items) {
+      if (block.type === "paragraph" || block.type === "heading") inline(block.text);
+      else if (block.type === "blockquote") blocks(block.blocks);
+      else if (block.type === "list") block.items.forEach(inline);
+      else if (block.type === "table") {
+        block.headers.forEach(inline);
+        block.rows.forEach((row) => row.forEach(inline));
+      }
+    }
+  };
+  blocks(parseMarkdown(source));
+  return links;
+}
+
 export function tokenizeInline(source) {
   const text = String(source ?? "");
   const tokens = [];

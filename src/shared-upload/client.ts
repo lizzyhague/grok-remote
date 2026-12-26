@@ -1,3 +1,5 @@
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   request as httpRequest,
   type IncomingMessage,
@@ -26,8 +28,8 @@ export class SharedUploadClient {
     originalName: string;
     declaredMime: string;
     expectedSize: number;
-  }): Promise<UploadTicket> {
-    return this.#jsonRequest<UploadTicket>("POST", "/v1/tickets", input);
+  }, signal?: AbortSignal): Promise<UploadTicket> {
+    return this.#jsonRequest<UploadTicket>("POST", "/v1/tickets", input, signal);
   }
 
   async upload(
@@ -42,6 +44,61 @@ export class SharedUploadClient {
       source,
     );
     return response.attachment;
+  }
+
+  async uploadStream(
+    ticket: string,
+    contentLength: number,
+    source: AsyncIterable<Uint8Array>,
+    signal?: AbortSignal,
+  ): Promise<PublicAttachment> {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const input = Readable.from(source);
+      let sent = false;
+      let result: PublicAttachment | undefined;
+      const finish = () => { if (sent && result) resolve(result); };
+      const request = httpRequest({
+        socketPath: this.#socketPath, path: "/v1/uploads", method: "POST", ...(signal ? { signal } : {}),
+        headers: {
+          "content-type": "application/octet-stream", "content-length": contentLength,
+          "x-upload-ticket": ticket,
+        },
+      }, (response) => {
+        void collectResponse<{ attachment: PublicAttachment }>(response).then((value) => {
+          if (!value.attachment || typeof value.attachment.id !== "string" || !value.attachment.id) {
+            input.destroy(); request.destroy();
+            reject(new SharedUploadError("invalid_response", "The shared upload service returned an invalid response.", 502));
+            return;
+          }
+          result = value.attachment;
+          finish();
+        }, (error: unknown) => { input.destroy(); request.destroy(); reject(error); });
+      });
+      request.once("error", (error) => { input.destroy(); reject(error); });
+      request.setTimeout(30_000, () => request.destroy(new Error("The shared upload service request timed out.")));
+      void pipeline(input, request, signal ? { signal } : {}).then(() => { sent = true; finish(); }, reject);
+    });
+  }
+
+  getContent(binding: AttachmentBinding, attachmentId: string, signal?: AbortSignal): Promise<IncomingMessage> {
+    const body = Buffer.from(JSON.stringify(binding));
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({
+        socketPath: this.#socketPath,
+        path: `/v1/attachments/${encodeURIComponent(attachmentId)}/content`, method: "POST",
+        ...(signal ? { signal } : {}),
+        headers: { "content-type": "application/json", "content-length": body.byteLength },
+      }, (response) => {
+        if ((response.statusCode ?? 0) >= 200 && (response.statusCode ?? 0) < 300) resolve(response);
+        else void collectResponse(response).then(() => reject(
+          new SharedUploadError("invalid_response", "The shared upload service returned an invalid response.", 502),
+        ), reject);
+      });
+      request.once("error", (error) => reject(signal?.aborted ? signal.reason : connectionError(error)));
+      request.setTimeout(30_000, () => request.destroy(new Error("The shared upload service request timed out.")));
+      request.end(body);
+    });
   }
 
   async createLease(
@@ -65,18 +122,19 @@ export class SharedUploadClient {
     await this.#jsonRequest("POST", `/v1/leases/${encodeURIComponent(leaseId)}/release`, { ownerId });
   }
 
-  #jsonRequest<Result>(method: string, route: string, value: unknown): Promise<Result> {
+  #jsonRequest<Result>(method: string, route: string, value: unknown, signal?: AbortSignal): Promise<Result> {
     const body = value === undefined ? null : Buffer.from(JSON.stringify(value));
     return new Promise((resolve, reject) => {
       const request = httpRequest({
         socketPath: this.#socketPath,
+        ...(signal ? { signal } : {}),
         path: route,
         method,
         headers: body
           ? { "content-type": "application/json", "content-length": body.byteLength }
           : undefined,
       }, (response) => void collectResponse<Result>(response).then(resolve, reject));
-      request.once("error", (error) => reject(connectionError(error)));
+      request.once("error", (error) => reject(signal?.aborted ? signal.reason : connectionError(error)));
       request.setTimeout(30_000, () => request.destroy(new Error("The shared upload service request timed out.")));
       request.end(body ?? undefined);
     });
