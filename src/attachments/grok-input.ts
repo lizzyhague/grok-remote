@@ -40,14 +40,14 @@ export function attachmentDisplayText(
 export function buildGrokPrompt(
   text: string,
   attachments: ResolvedAttachment[],
+  deliveryFeedbackBlock?: string,
 ): AcpPromptContent[] {
   validateGrokAttachments(attachments);
   const prompt: AcpPromptContent[] = [{
     type: "text",
     text: attachmentDisplayText(text, attachments),
   }];
-  if (attachments.length === 0) return prompt;
-  prompt.push({
+  if (attachments.length > 0) prompt.push({
     type: "text",
     text: formatPrivateAttachmentPathsBlock(attachments.map((attachment) => ({
       id: attachment.id,
@@ -57,5 +57,6 @@ export function buildGrokPrompt(
       size: attachment.size,
     }))),
   });
+  if (deliveryFeedbackBlock) prompt.push({ type: "text", text: deliveryFeedbackBlock });
   return prompt;
 }

@@ -6,11 +6,11 @@ Grok Remote is a single-user, self-hosted PWA for controlling the Grok CLI from 
 
 ```text
 Browser PWA -> HTTPS entry point -> 127.0.0.1:<GROK_REMOTE_PORT>
-                                      |-> shared ai-remote-upload on a Unix socket (attachments only)
+                                      |-> shared ai-remote-upload on a Unix socket (uploads and delivery copies)
                                       `-> on-demand worker: grok agent stdio (ACP JSON-RPC)
 ```
 
-The browser sees only the restricted application protocol. It receives no absolute paths, ACP internal IDs, or terminal capability.
+The browser sees only the restricted application protocol. It receives no attachment storage paths, private upload bindings, or terminal capability.
 
 ## Modules
 
@@ -23,6 +23,7 @@ The browser sees only the restricted application protocol. It receives no absolu
 | `src/commands` | Slash-command catalog and execution |
 | `src/projects` | Project allowlist parsing |
 | `src/attachments` | Attachment path instructions for the CLI and replacement of known paths with original names |
+| `src/deliveries` | Private delivery records, checked file copies, download lookup, and next-prompt feedback |
 | `src/shared-upload` | Thin client for the separate `ai-remote-upload` project |
 | `src/shared` | Stable interface-text keys and parameters sent by the backend |
 | `src/platform` | Platform differences such as available-memory readings |
@@ -50,6 +51,12 @@ A process starts only when work needs to run. If an accepted message has no work
 After the backend accepts a message, the page may close while the turn completes and is saved. Reopening resumes the live stream or loads the completed reply.
 
 Grok's native session is the source of truth for conversation content. The application additionally stores active-turn state, events, permission mode, native session ID, archive and trash marks, and an attachment display index containing IDs, original names, and real paths.
+
+## File deliveries
+
+`/deliver?path=...` links identify individual files under the same configured project directories and `~/preview` roots used by `/view`. The backend checks ordinary-file identity, sensitive names, a 25 MiB limit, and changes during reading before saving a 30-day copy through the shared upload service. All assistant segments are prepared together at turn completion. Stop and shutdown can cancel preparation.
+
+Private per-session atomic JSON in `deliveries/` stores turn results and pending next-prompt feedback. Startup rebuilds the attachment-ID download index. History joins public results to native prompt IDs or indexes, with path-set fallback, before pagination. Live `message.updated` events precede terminal turn status and support event replay. Browser projections omit upload bindings. Rewind and permanent deletion revoke local download access; trash retains it. Downloads use authenticated `GET/HEAD /deliveries/<id>` with attachment disposition and sandbox headers.
 
 ## Permissions
 

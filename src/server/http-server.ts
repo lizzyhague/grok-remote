@@ -9,6 +9,8 @@ import type { AddressInfo } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
+import type { DeliveryResult } from "../deliveries/prepare.ts";
+
 import {
   WebSocket,
   WebSocketServer,
@@ -44,7 +46,9 @@ export type RemoteWebSocketServerOptions = {
   allowedOrigins?: string[];
   frameAncestors?: readonly string[];
   webRoot?: string;
-  uploads?: Pick<SharedUploadClient, "upload">;
+  uploads?: Pick<SharedUploadClient, "upload"> & Partial<Pick<SharedUploadClient, "getContent">>;
+  findDelivery?: (id: string) => Extract<DeliveryResult, { status: "available" }> | null |
+    Promise<Extract<DeliveryResult, { status: "available" }> | null>;
 };
 
 const DEFAULT_WEB_ROOT = fileURLToPath(new URL("../../public/", import.meta.url));
@@ -95,6 +99,8 @@ export class RemoteWebSocketServer {
   /** Loaded and fixed at listen(); later frontend worktree changes require a restart. */
   #webAssets: WebAssets | null = null;
   readonly #uploads: RemoteWebSocketServerOptions["uploads"];
+  readonly #findDelivery: NonNullable<RemoteWebSocketServerOptions["findDelivery"]>;
+  readonly #downloadsInFlight = new Set<AbortController>();
   readonly #http: Server;
   readonly #webSockets: WebSocketServer;
   readonly #connections = new Map<WebSocket, BrowserConnection>();
@@ -118,6 +124,7 @@ export class RemoteWebSocketServer {
     this.#frameAncestors = frameAncestors.length ? frameAncestors.join(" ") : "'none'";
     this.#webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
     this.#uploads = options.uploads;
+    this.#findDelivery = options.findDelivery ?? (() => null);
     this.#http = createServer((request, response) => {
       void this.#serveHttp(request, response).catch(() => {
         if (response.headersSent) response.destroy();
@@ -179,7 +186,12 @@ export class RemoteWebSocketServer {
       await this.#login(request, response);
       return;
     }
-    if (["/auth/session", "/raw", "/attachments/upload"].includes(pathname)) {
+    if (pathname.startsWith("/deliveries/")) {
+      response.setHeader("cache-control", "no-store");
+      response.setHeader("x-content-type-options", "nosniff");
+      response.setHeader("content-security-policy", "default-src 'none'; sandbox");
+    }
+    if (["/auth/session", "/raw", "/attachments/upload"].includes(pathname) || pathname.startsWith("/deliveries/")) {
       if (!this.#originAllowed(request)) {
         sendJson(response, 403, { error: { message: "The request origin does not match." } });
         return;
@@ -196,6 +208,10 @@ export class RemoteWebSocketServer {
         response.setHeader("allow", "GET");
         sendJson(response, 405, { error: { message: "Only GET is allowed." } });
       } else sendJson(response, 200, { authenticated: true });
+      return;
+    }
+    if (pathname.startsWith("/deliveries/")) {
+      await this.#serveDelivery(request, response, pathname);
       return;
     }
     if (pathname === "/raw") {
@@ -278,6 +294,65 @@ export class RemoteWebSocketServer {
       else await pipeline(file.handle.createReadStream({ autoClose: false, end: file.size - 1 }), response);
     } finally {
       await file.handle.close();
+    }
+  }
+
+  async #serveDelivery(request: IncomingMessage, response: ServerResponse, pathname: string): Promise<void> {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.setHeader("allow", "GET, HEAD");
+      sendJson(response, 405, { error: { message: "Only GET or HEAD is allowed." } });
+      return;
+    }
+    const match = /^\/deliveries\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu.exec(pathname);
+    const id = match?.[1];
+    const delivery = id ? await this.#findDelivery(id) : null;
+    if (!id || !delivery) {
+      sendJson(response, 404, { error: { message: "The delivery does not exist." } });
+      return;
+    }
+    if (delivery.expiresAtMs <= Date.now()) {
+      sendJson(response, 410, { error: { message: "The delivery has expired." } });
+      return;
+    }
+    if (!this.#uploads?.getContent || !this.#listening) {
+      response.setHeader("connection", "close");
+      sendJson(response, 503, { error: { message: "The attachment service is not available." } });
+      return;
+    }
+    if (response.destroyed) return;
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    this.#downloadsInFlight.add(controller);
+    response.once("close", onClose);
+    let source: IncomingMessage | null = null;
+    try {
+      source = await this.#uploads.getContent(delivery.binding, id, controller.signal);
+      const length = source.headers["content-length"];
+      if (typeof length !== "string" || !/^\d+$/u.test(length) || Number(length) !== delivery.size) {
+        sendJson(response, 502, { error: { message: "The attachment service returned invalid content." } });
+        return;
+      }
+      response.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": delivery.size,
+        "content-disposition": downloadDisposition(delivery.name),
+      });
+      if (request.method === "HEAD" || delivery.size === 0) response.end();
+      else await pipeline(source, response, { signal: controller.signal });
+    } catch (error) {
+      if (response.headersSent) response.destroy();
+      else {
+        if (!this.#listening) response.setHeader("connection", "close");
+        const status = error instanceof SharedUploadError
+          ? error.status === 404 && error.code === "attachment_unavailable" ? 410
+            : error.status === 404 || error.status === 503 ? 503 : 502
+          : 502;
+        sendJson(response, status, { error: { message: status === 410 ? "The delivery has expired." : "The attachment service is not available." } });
+      }
+    } finally {
+      source?.destroy();
+      response.off("close", onClose);
+      this.#downloadsInFlight.delete(controller);
     }
   }
 
@@ -436,6 +511,7 @@ export class RemoteWebSocketServer {
       return;
     }
     this.#listening = false;
+    for (const controller of this.#downloadsInFlight) controller.abort();
     const httpClosed = new Promise<void>((resolve, reject) => {
       this.#http.close((error) => error ? reject(error) : resolve());
     });
@@ -573,4 +649,11 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
     "x-content-type-options": "nosniff",
   });
   response.end(body);
+}
+
+function downloadDisposition(name: string): string {
+  const safe = name.replace(/[\x00-\x1f\x7f"\\]/gu, "_").toWellFormed();
+  const ascii = safe.replace(/[^\x20-\x7e]/gu, "_");
+  const encoded = encodeURIComponent(safe).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }

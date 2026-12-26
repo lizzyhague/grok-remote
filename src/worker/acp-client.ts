@@ -19,6 +19,7 @@ export type AcpPermissionRequest = {
 export type AcpUpdate = {
   sessionId: string;
   update: Record<string, unknown>;
+  meta?: Record<string, unknown>;
 };
 
 export type AcpContextInfo = {
@@ -91,7 +92,8 @@ type Pending = {
 export const GROK_REMOTE_SESSION_RULES = [
   "Grok Remote is a remote-use platform made of a browser PWA and a local backend. It connects Grok to a web page through Grok ACP, so the user can use Grok from a phone or a computer. You are talking with the user through Grok Remote. The user sends messages from the web page and sees the Grok Remote browser interface, not the Grok TUI terminal interface.",
   "The backend service `grok-remote` hosts this conversation and is part of the current session's runtime. Modifying, restarting or stopping the service's process, configuration or network connection may interrupt the current session. Before any operation that touches Grok Remote itself, explain the impact first. Do the operations and checks you can do yourself; use a delayed restart when needed. If the user must restart the service outside the current session, give only the minimal command needed.",
-  "Markdown documents and images that need to be shown to the user fall into two categories. Permanent files go in their proper locations inside the current project. Temporary previews used only for comparison, selection or experimentation always go in ~/preview, whatever the project, and are not added to Git; the user deletes them after viewing. Do not put these files in ~/.grok or /tmp. In your reply, provide a Markdown link whose target is /view?path= followed by the URL-encoded absolute path.",
+  "File previews (/view): /view previews only Markdown documents and images. /view and /deliver share the allowed directories: configured project directories and ~/preview. Permanent files go in their proper locations inside the current project. Temporary previews used only for comparison, selection or experimentation always go in ~/preview, whatever the project, and are not added to Git; the user deletes them after viewing. Do not put these files in ~/.grok or /tmp. Provide a Markdown link whose target is /view?path= followed by the URL-encoded absolute path, for example [Preview report](/view?path=%2Fexample%2Fproject%2Freport.md).",
+  "Delivering files (/deliver): To give the user a downloadable file, provide a Markdown link whose target is /deliver?path= followed by the URL-encoded absolute path, for example [Download report](/deliver?path=%2Fexample%2Fproject%2Freport.pdf). Do not put the link in inline code or a fenced code block. Only individual regular files within the shared allowed directories can be delivered, up to 25 MiB each; directories cannot be delivered. Delivery and /view previews are independent; you can provide both links for the same file. Grok Remote prepares a copy after the entire turn ends and renders a download card. Do not invent /deliveries/<id> links. Delivery results arrive with the next input in an [AI_REMOTE_DELIVERY_RESULTS_V1] platform block; this is not user speech. If delivery fails, address the reported reason before delivering again.",
 ].join("\n\n");
 
 /**
@@ -117,6 +119,7 @@ export class AcpClient extends EventEmitter {
       if (text) this.emit("stderr", text);
     });
     proc.on("exit", (code, signal) => {
+      this.#closed = true;
       this.#failAll(new Error(`The Grok worker exited (${signal ?? code ?? "unknown"}).`));
       this.emit("exit", { code, signal });
     });
@@ -221,11 +224,12 @@ export class AcpClient extends EventEmitter {
   async sessionPrompt(
     sessionId: string,
     input: string | AcpPromptContent[],
+    onSent?: () => void,
   ): Promise<{ stopReason?: string }> {
     return await this.request("session/prompt", {
       sessionId,
       prompt: typeof input === "string" ? [{ type: "text", text: input }] : input,
-    }) as { stopReason?: string };
+    }, onSent) as { stopReason?: string };
   }
 
   sessionCancel(sessionId: string): void {
@@ -251,14 +255,20 @@ export class AcpClient extends EventEmitter {
     });
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
-    if (this.#closed) {
+  request(method: string, params: unknown, onSent?: () => void): Promise<unknown> {
+    if (this.#closed || this.#proc.stdin.destroyed || this.#proc.stdin.writableEnded) {
       return Promise.reject(new Error("The Grok worker is already closed."));
     }
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });
-      this.#write({ jsonrpc: "2.0", id, method, params });
+      try {
+        this.#write({ jsonrpc: "2.0", id, method, params });
+        onSent?.();
+      } catch (error) {
+        this.#pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
@@ -308,6 +318,11 @@ export class AcpClient extends EventEmitter {
         this.emit("update", {
           sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
           update: (params.update ?? {}) as Record<string, unknown>,
+          meta: {
+            ...metadata((message as unknown as Record<string, unknown>)._meta),
+            ...metadata(params._meta),
+            ...metadata(metadata(params.update)._meta),
+          },
         } satisfies AcpUpdate);
       }
       this.emit("notification", message);
@@ -370,4 +385,8 @@ function isRewindPoint(value: unknown): value is AcpRewindPoint {
     value !== null &&
     Number.isInteger((value as AcpRewindPoint).prompt_index) &&
     (value as AcpRewindPoint).prompt_index >= 0;
+}
+
+function metadata(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

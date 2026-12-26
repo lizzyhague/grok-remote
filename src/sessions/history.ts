@@ -1,3 +1,7 @@
+import { findDeliveryLinks } from "../../public/markdown.js";
+import { stripDeliveryResultsBlock } from "../deliveries/message.ts";
+import { publicDeliveryResult } from "../deliveries/prepare.ts";
+import type { TurnDeliveries } from "../deliveries/store.ts";
 import type { AttachmentDisplayMapping } from "../attachments/path-redaction.ts";
 import { redactKnownAttachmentPaths } from "../attachments/path-redaction.ts";
 import {
@@ -27,6 +31,7 @@ export type ParseUpdatesOptions = {
    */
   activePromptIndex?: number | undefined;
   mappings?: readonly AttachmentDisplayMapping[];
+  deliveryRecords?: readonly TurnDeliveries[];
   attachmentRecords?: Array<{
     messageId: string;
     attachments: AttachmentDisplayMapping[];
@@ -156,6 +161,7 @@ export function parseUpdatesJsonl(
     latestByPromptIndex.set(turn.promptIndex, turn);
   }
 
+  const usedDeliveries = new Set<TurnDeliveries>();
   return turns
     .filter((turn) => {
       if (turn.promptIndex === null) return true;
@@ -167,7 +173,11 @@ export function parseUpdatesJsonl(
       }
       return latestByPromptIndex.get(turn.promptIndex) === turn;
     })
-    .map((turn) => freezeTurn(turn, options));
+    .map((turn) => {
+      const snapshot = freezeTurn(turn, options);
+      attachDeliveries(snapshot, turn.promptIndex, options.deliveryRecords ?? [], usedDeliveries);
+      return snapshot;
+    });
 }
 
 type MutableTurn = {
@@ -338,7 +348,7 @@ function freezeTurn(turn: MutableTurn, options: ParseUpdatesOptions): TurnSnapsh
             })),
           });
         }
-        item.text = stripPrivateAttachmentPaths(item.text);
+        item.text = stripDeliveryResultsBlock(stripPrivateAttachmentPaths(item.text));
       }
       if (!item.text && item.role === "user") continue;
       items.push(item);
@@ -467,4 +477,24 @@ export function sliceTurnPage(turns: TurnSnapshot[], maxTurns = HISTORY_PAGE_SIZ
     start--;
   }
   return { tasks: turns.slice(start), older: turns.slice(0, start) };
+}
+
+/** Native prompt metadata wins; path-set fallback only consumes one record per turn. */
+function attachDeliveries(
+  turn: TurnSnapshot, promptIndex: number | null, records: readonly TurnDeliveries[], used: Set<TurnDeliveries>,
+): void {
+  const messages = turn.items.filter((item) => item.type === "message" && item.role === "assistant");
+  const paths = new Set(messages.flatMap((item) => item.type === "message" ? findDeliveryLinks(item.text).map((link) => link.path) : []));
+  if (!paths.size) return;
+  const byId = records.find((record) => !used.has(record) && record.promptId === turn.id);
+  const byIndex = records.find((record) => !used.has(record) && promptIndex !== null && record.promptIndex === promptIndex);
+  const match = byId ?? byIndex ?? records.find((record) => !used.has(record) &&
+    record.deliveries.length === paths.size && record.deliveries.every((item) => paths.has(item.path)));
+  if (!match) return;
+  used.add(match);
+  for (const item of messages) {
+    if (item.type !== "message") continue;
+    const ownPaths = new Set(findDeliveryLinks(item.text).map((link) => link.path));
+    if (ownPaths.size) item.deliveries = match.deliveries.filter((result) => ownPaths.has(result.path)).map(publicDeliveryResult);
+  }
 }

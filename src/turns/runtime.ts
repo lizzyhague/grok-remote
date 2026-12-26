@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 
+import { findDeliveryLinks } from "../../public/markdown.js";
+import { formatDeliveryResultsBlock, stripDeliveryResultsBlock } from "../deliveries/message.ts";
+import { interruptedDeliveries, prepareDeliveries, publicDeliveryResult, type DeliveryResult } from "../deliveries/prepare.ts";
+import type { DeliveryStore } from "../deliveries/store.ts";
 import {
   attachmentDisplayText,
   buildGrokPrompt,
@@ -104,6 +108,11 @@ type LiveWorker = {
   tools: Map<string, PublicToolView>;
   pathRedactors: Map<string, { kind: "message" | "command"; redactor: AttachmentPathStreamRedactor }>;
   pendingApproval: PendingApproval | null;
+  assistantMessages: Map<string, string>;
+  nativePromptId: string | null;
+  nativePromptIndex: number | null;
+  deliveryAbort: AbortController | null;
+  draining: Promise<void> | null;
 };
 
 type PendingApproval = {
@@ -121,10 +130,11 @@ export class TurnRuntime {
   readonly #maxWorkers: number;
   readonly #minFreeMemoryBytes: number;
   readonly #availableMemory: () => Promise<MemoryReading>;
-  readonly #uploads: Pick<
-    SharedUploadClient,
-    "createLease" | "renewLease" | "releaseLease"
-  > | undefined;
+  readonly #uploads: (Pick<SharedUploadClient, "createLease" | "renewLease" | "releaseLease"> &
+    Partial<Pick<SharedUploadClient, "createTicket" | "uploadStream">>) | undefined;
+  readonly #deliveryRoots: readonly string[];
+  readonly #deliveryStore: DeliveryStore | null;
+  #disposing = false;
   readonly #attachmentIndex: AttachmentDisplayIndex | null;
   readonly #listeners = new Set<(event: BrowserTurnEvent) => void>();
   readonly #workers = new Map<string, LiveWorker>();
@@ -143,7 +153,10 @@ export class TurnRuntime {
     maxWorkers?: number;
     minFreeMemoryBytes?: number;
     availableMemory?: () => Promise<MemoryReading>;
-    uploads?: Pick<SharedUploadClient, "createLease" | "renewLease" | "releaseLease">;
+    uploads?: Pick<SharedUploadClient, "createLease" | "renewLease" | "releaseLease"> &
+      Partial<Pick<SharedUploadClient, "createTicket" | "uploadStream">>;
+    deliveryRoots?: readonly string[];
+    deliveryStore?: DeliveryStore;
     attachmentIndex?: AttachmentDisplayIndex;
   }) {
     this.#store = options.store;
@@ -155,6 +168,8 @@ export class TurnRuntime {
     this.#minFreeMemoryBytes = options.minFreeMemoryBytes ?? DEFAULT_MIN_FREE_MEMORY_BYTES;
     this.#availableMemory = options.availableMemory ?? readAvailableMemory;
     this.#uploads = options.uploads;
+    this.#deliveryRoots = options.deliveryRoots ?? [];
+    this.#deliveryStore = options.deliveryStore ?? null;
     this.#attachmentIndex = options.attachmentIndex ?? null;
     if (this.#uploads) {
       this.#attachmentLeaseTimer = setInterval(() => {
@@ -415,8 +430,9 @@ export class TurnRuntime {
       }
       const promptText = typeof result.prompt_text === "string" ? result.prompt_text : null;
       const visiblePrompt = promptText
-        ? this.#redactText(worker.sessionKey, stripPrivateAttachmentPaths(promptText))
+        ? this.#redactText(worker.sessionKey, stripDeliveryResultsBlock(stripPrivateAttachmentPaths(promptText)))
         : null;
+      await this.#deliveryStore?.clearAfterRewind(worker.sessionKey, latest.prompt_index);
       await this.#emit(worker.sessionKey, {
         type: "session.rewound",
         promptText: visiblePrompt,
@@ -433,6 +449,7 @@ export class TurnRuntime {
 
   #requestStop(worker: LiveWorker, reason: string): void {
     worker.stopReason ??= reason;
+    worker.deliveryAbort?.abort();
     if (worker.pendingApproval) {
       this.#resolveApproval(worker, { outcome: "cancelled" });
     }
@@ -506,15 +523,44 @@ export class TurnRuntime {
   async markOrphanedTurnsInterrupted(): Promise<void> {
     for (const meta of await this.#store.listMeta()) {
       const events = await this.#store.eventsSince(meta.id, 0);
-      const last = [...events].reverse().find((item) =>
-        item.event.type === "turn.status" || item.event.type === "turn.accepted"
-      );
-      if (!last) continue;
-      const status = itemStatus(last.event);
-      if (status === "queued" || status === "running" || status === "waiting_for_permission") {
+      const turns = new Map<string, BrowserTurnEvent>();
+      for (const { event } of events) {
+        if ((event.type === "turn.status" || event.type === "turn.accepted") && typeof event.turnId === "string") {
+          turns.set(event.turnId, event);
+        }
+      }
+      for (const [turnId, last] of turns) {
+        const status = itemStatus(last);
+        if (status !== "queued" && status !== "running" && status !== "waiting_for_permission") continue;
+        if (this.#deliveryStore) {
+          const messages = new Map<string, string>();
+          const updated = new Set<string>();
+          let promptId: string | undefined;
+          let promptIndex: number | undefined;
+          for (const { event } of events) {
+            if (event.turnId !== turnId || typeof event.itemId !== "string") continue;
+            if (typeof event.promptId === "string") promptId = event.promptId;
+            if (typeof event.promptIndex === "number") promptIndex = event.promptIndex;
+            if (event.type === "message.delta" && typeof event.text === "string") {
+              messages.set(event.itemId, (messages.get(event.itemId) ?? "") + event.text);
+            }
+            if (event.type === "message.updated") updated.add(event.itemId);
+          }
+          const sources = [...messages.values()];
+          if (sources.some((text) => findDeliveryLinks(text).length > 0)) {
+            const existing = this.#deliveryStore.deliveriesForSession(meta.id).find((record) => record.turnId === turnId);
+            const results = existing?.deliveries ?? interruptedDeliveries(sources);
+            if (!existing) await this.#deliveryStore.saveTurnDeliveries(meta.id, {
+              turnId, deliveries: results, createdAtMs: Date.now(),
+              ...(promptId === undefined ? {} : { promptId }),
+              ...(promptIndex === undefined ? {} : { promptIndex }),
+            });
+            await this.#emitDeliveryUpdates(meta.id, turnId, messages, results, updated);
+          }
+        }
         await this.#emit(meta.id, {
           type: "turn.status",
-          turnId: last.event.turnId,
+          turnId,
           status: "interrupted",
           reason: "The backend restarted, so the previous turn could not continue.",
         });
@@ -523,17 +569,23 @@ export class TurnRuntime {
   }
 
   async dispose(): Promise<void> {
+    this.#disposing = true;
+    const workers = [...this.#workers.values()];
+    for (const worker of workers) this.#requestStop(worker, "The backend stopped, so this turn was interrupted.");
     this.#unsubscribePresence();
     if (this.#attachmentLeaseTimer) clearInterval(this.#attachmentLeaseTimer);
     this.#attachmentLeaseTimer = null;
-    await Promise.all([...this.#workers.values()].map((worker) => this.#shutdown(worker)));
+    await Promise.all(workers.map((worker) => this.#shutdown(worker)));
+    await Promise.all(workers.map((worker) => worker.draining));
     await Promise.all([...this.#attachmentLeases.entries()].map(([turnId, lease]) =>
       this.#releaseAttachmentLease(turnId, lease)
     ));
     await this.#attachmentIndex?.drain();
+    await this.#deliveryStore?.drain();
   }
 
   async #ensureWorker(meta: StoredSessionMeta): Promise<LiveWorker> {
+    if (this.#disposing) throw new Error("The backend is stopping.");
     const key = meta.grokSessionId ?? meta.id;
     const existing = this.#workers.get(meta.id) ?? (meta.grokSessionId
       ? this.#workers.get(meta.grokSessionId)
@@ -579,6 +631,11 @@ export class TurnRuntime {
       tools: new Map(),
       pathRedactors: new Map(),
       pendingApproval: null,
+      assistantMessages: new Map(),
+      nativePromptId: null,
+      nativePromptIndex: null,
+      deliveryAbort: null,
+      draining: null,
     };
 
     client.on("update", (update: AcpUpdate) => {
@@ -597,7 +654,8 @@ export class TurnRuntime {
       console.error(`Grok worker: ${text}`);
     });
     client.on("exit", () => {
-      if (this.#workers.get(worker.sessionKey) === worker) {
+      // Keep an active worker registered until queued updates and delivery persistence finish.
+      if (!worker.busy && this.#workers.get(worker.sessionKey) === worker) {
         this.#workers.delete(worker.sessionKey);
         if (worker.grokSessionId) this.#workers.delete(worker.grokSessionId);
       }
@@ -643,7 +701,18 @@ export class TurnRuntime {
     }
   }
 
-  async #drain(worker: LiveWorker): Promise<void> {
+  #drain(worker: LiveWorker): Promise<void> {
+    if (worker.draining) return worker.draining;
+    const work = this.#runQueue(worker);
+    worker.draining = work;
+    void work.finally(() => {
+      if (worker.draining === work) worker.draining = null;
+      if (worker.queue.length > 0) void this.#drain(worker);
+    }).catch(() => {});
+    return work;
+  }
+
+  async #runQueue(worker: LiveWorker): Promise<void> {
     if (worker.busy) return;
     worker.busy = true;
     try {
@@ -653,6 +722,9 @@ export class TurnRuntime {
         worker.currentTurnId = item.turnId;
         worker.currentAssistantItemId = null;
         worker.assistantSegment = 0;
+        worker.assistantMessages.clear();
+        worker.nativePromptId = null;
+        worker.nativePromptIndex = null;
         worker.tools.clear();
         worker.pathRedactors.clear();
         let status: "completed" | "interrupted" | "failed" = "failed";
@@ -689,10 +761,17 @@ export class TurnRuntime {
               attachments: item.attachments.map(publicAttachment),
             });
             this.#throwIfStopped(worker);
-            const result = await worker.client.sessionPrompt(
+            const feedback = this.#deliveryStore?.getPendingFeedback(worker.sessionKey) ?? [];
+            let sent = false;
+            const prompt = worker.client.sessionPrompt(
               grokSessionId,
-              buildGrokPrompt(item.text, item.attachments),
+              buildGrokPrompt(item.text, item.attachments, formatDeliveryResultsBlock(feedback)),
+              () => { sent = true; },
             );
+            // Observe failures while the atomic feedback update is in progress.
+            void prompt.catch(() => {});
+            if (sent && feedback.length) await this.#deliveryStore?.clearPendingFeedback(worker.sessionKey, feedback);
+            const result = await prompt;
             stop = result.stopReason ?? "end_turn";
           } else {
             await worker.client.sessionCompact(grokSessionId);
@@ -707,10 +786,15 @@ export class TurnRuntime {
           status = worker.stopReason ? "interrupted" : "failed";
           reason = worker.stopReason ?? (error instanceof Error ? error.message : "This turn failed.");
         } finally {
-          await this.#releaseTaskAttachmentLease(item.turnId);
-          if (worker.queue.length === 0) await this.#shutdown(worker);
           await worker.updates;
           await this.#flushPathRedactors(worker);
+          await this.#sealAssistant(worker);
+          try {
+            await this.#prepareTurnDeliveries(worker, item.turnId, status);
+          } finally {
+            await this.#releaseTaskAttachmentLease(item.turnId);
+            if (worker.queue.length === 0) await this.#shutdown(worker);
+          }
           worker.currentTurnId = null;
           worker.currentAssistantItemId = null;
           worker.tools.clear();
@@ -725,9 +809,57 @@ export class TurnRuntime {
       }
     } finally {
       worker.busy = false;
-      if (worker.queue.length > 0) {
-        void this.#drain(worker);
+    }
+  }
+
+  async #prepareTurnDeliveries(worker: LiveWorker, turnId: string, status: string): Promise<void> {
+    const source = [...worker.assistantMessages.values()];
+    if (!source.some((text) => findDeliveryLinks(text).length > 0)) return;
+    let results = interruptedDeliveries(source);
+    if (status === "completed" && !worker.stopReason && !this.#disposing) {
+      const client = this.#uploads;
+      const controller = new AbortController();
+      worker.deliveryAbort = controller;
+      try {
+        if (!this.#deliveryStore || !this.#deliveryRoots.length || !client?.createTicket || !client.uploadStream) {
+          results = results.map((item) => ({ ...item, status: "failed", reason: "upload_failed" }));
+        } else {
+          const meta = await this.#store.readMeta(worker.sessionKey);
+          this.#throwIfStopped(worker);
+          if (!meta) throw new Error("The session no longer exists.");
+          results = await prepareDeliveries({ source, roots: this.#deliveryRoots,
+            binding: { caller: "grok", projectId: meta.projectId, sessionId: worker.sessionKey },
+            client: { createTicket: client.createTicket.bind(client), uploadStream: client.uploadStream.bind(client) },
+            signal: controller.signal });
+        }
+      } catch {
+        results = interruptedDeliveries(source);
+        if (!controller.signal.aborted && !worker.stopReason && !this.#disposing) {
+          results = results.map((item) => ({ ...item, status: "failed", reason: "upload_failed" }));
+        }
+      } finally {
+        if (controller.signal.aborted || worker.stopReason || this.#disposing) results = interruptedDeliveries(source);
+        worker.deliveryAbort = null;
       }
+    }
+    await this.#deliveryStore?.saveTurnDeliveries(worker.sessionKey, {
+      turnId, deliveries: results, createdAtMs: Date.now(),
+      ...(worker.nativePromptId === null ? {} : { promptId: worker.nativePromptId }),
+      ...(worker.nativePromptIndex === null ? {} : { promptIndex: worker.nativePromptIndex }),
+    });
+    await this.#emitDeliveryUpdates(worker.sessionKey, turnId, worker.assistantMessages, results);
+  }
+
+  async #emitDeliveryUpdates(
+    sessionId: string, turnId: string, messages: ReadonlyMap<string, string>, results: DeliveryResult[],
+    skip: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
+    for (const [itemId, text] of messages) {
+      if (skip.has(itemId)) continue;
+      const paths = new Set(findDeliveryLinks(text).map((link) => link.path));
+      if (!paths.size) continue;
+      await this.#emit(sessionId, { type: "message.updated", turnId, itemId,
+        deliveries: results.filter((item) => paths.has(item.path)).map(publicDeliveryResult) });
     }
   }
 
@@ -765,6 +897,13 @@ export class TurnRuntime {
     const turnId = worker.currentTurnId;
     if (!turnId) return;
     const update = payload.update;
+    const meta = payload.meta ?? {};
+    const promptId = meta.promptId ?? meta.prompt_id ?? update.prompt_id;
+    const promptIndex = meta.promptIndex ?? meta.prompt_index ?? update.promptIndex ?? update.prompt_index;
+    if (typeof promptId === "string" && promptId) worker.nativePromptId = promptId;
+    if (typeof promptIndex === "number" && Number.isSafeInteger(promptIndex) && promptIndex >= 0) {
+      worker.nativePromptIndex = promptIndex;
+    }
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
     if (kind === "user_message_chunk") return;
     if (kind === "agent_thought_chunk") {
@@ -911,6 +1050,7 @@ export class TurnRuntime {
   }
 
   async #shutdown(worker: LiveWorker): Promise<void> {
+    worker.deliveryAbort?.abort();
     if (worker.closing || worker.enqueuing > 0) return;
     if (worker.queue.length > 0) {
       void this.#drain(worker);
@@ -1026,6 +1166,7 @@ export class TurnRuntime {
   ): Promise<void> {
     const text = this.#pathRedactor(worker, event.itemId, event.kind).push(event.text);
     if (!text) return;
+    if (event.kind === "message") this.#recordAssistantDelta(worker, event.itemId, text);
     await this.#emit(worker.sessionKey, {
       type: event.type,
       turnId: event.turnId,
@@ -1045,12 +1186,18 @@ export class TurnRuntime {
     const leftover = entry.redactor.flush();
     worker.pathRedactors.delete(itemId);
     if (!leftover) return;
+    if (kind === "message") this.#recordAssistantDelta(worker, itemId, leftover);
     await this.#emit(worker.sessionKey, {
       type: kind === "message" ? "message.delta" : "command.output.delta",
       turnId,
       itemId,
       text: leftover,
     });
+  }
+
+  #recordAssistantDelta(worker: LiveWorker, itemId: string, text: string): void {
+    const visible = this.#redactText(worker.sessionKey, text);
+    worker.assistantMessages.set(itemId, (worker.assistantMessages.get(itemId) ?? "") + visible);
   }
 
   async #flushPathRedactors(worker: LiveWorker): Promise<void> {

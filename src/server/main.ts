@@ -4,6 +4,8 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
+import { DeliveryStore } from "../deliveries/store.ts";
+
 import { CommandRunner } from "../commands/runner.ts";
 import { ProjectCatalog } from "../projects/catalog.ts";
 import { GrokSessionDisk, resolveGrokHome } from "../sessions/disk.ts";
@@ -48,6 +50,8 @@ export async function main(): Promise<void> {
   const stateDir = resolveStateDir();
   const store = new RemoteSessionStore(stateDir);
   const attachmentIndex = await AttachmentDisplayIndex.open(stateDir);
+  const deliveryStore = await DeliveryStore.open(stateDir);
+  const viewableRoots = buildViewableRoots(projects.fileRoots(), [previewRoot]);
   const layout = await SessionLayoutStore.open(resolveLayoutStatePath());
   const presence = new PresenceTracker();
   const uploads = new SharedUploadClient(resolveSharedUploadSocket());
@@ -56,8 +60,10 @@ export async function main(): Promise<void> {
     projects,
     presence,
     grokBin,
+    deliveryRoots: viewableRoots,
     uploads,
     attachmentIndex,
+    deliveryStore,
     maxWorkers: readPositiveInt(process.env.GROK_REMOTE_MAX_WORKERS, DEFAULT_MAX_WORKERS),
     minFreeMemoryBytes: readPositiveInt(
       process.env.GROK_REMOTE_MIN_FREE_MEMORY_MB,
@@ -67,6 +73,7 @@ export async function main(): Promise<void> {
   const sessions = new SessionService(projects, disk, store, layout, {
     isRunning: (sessionId) => turns.isBusy(sessionId),
     attachmentIndex,
+    deliveryStore,
   });
   await sessions.discardUnboundPending();
   await turns.markOrphanedTurnsInterrupted();
@@ -76,7 +83,8 @@ export async function main(): Promise<void> {
     wsCompression,
     frameAncestors,
     token,
-    fileRoots: buildViewableRoots(projects.fileRoots(), [previewRoot]),
+    fileRoots: viewableRoots,
+    findDelivery: (id) => deliveryStore.findAvailable(id),
     allowedOrigins: readAllowedOrigins(process.env.GROK_REMOTE_ALLOWED_ORIGINS),
     services: {
       projects,

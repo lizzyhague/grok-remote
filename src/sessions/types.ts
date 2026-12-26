@@ -1,3 +1,5 @@
+import type { PublicDeliveryResult } from "../deliveries/prepare.ts";
+
 export type SessionState = "not_loaded" | "idle" | "active" | "error";
 
 export type SessionView = "active" | "archived" | "trash";
@@ -30,6 +32,7 @@ export type TimelineItem =
     id: string;
     role: "user" | "assistant";
     text: string;
+    deliveries?: PublicDeliveryResult[];
   }
   | {
     type: "command";

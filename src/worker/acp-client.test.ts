@@ -8,7 +8,8 @@ import { AcpClient, GROK_REMOTE_SESSION_RULES } from "./acp-client.ts";
 const EXPECTED_GROK_REMOTE_SESSION_RULES = [
   "Grok Remote is a remote-use platform made of a browser PWA and a local backend. It connects Grok to a web page through Grok ACP, so the user can use Grok from a phone or a computer. You are talking with the user through Grok Remote. The user sends messages from the web page and sees the Grok Remote browser interface, not the Grok TUI terminal interface.",
   "The backend service `grok-remote` hosts this conversation and is part of the current session's runtime. Modifying, restarting or stopping the service's process, configuration or network connection may interrupt the current session. Before any operation that touches Grok Remote itself, explain the impact first. Do the operations and checks you can do yourself; use a delayed restart when needed. If the user must restart the service outside the current session, give only the minimal command needed.",
-  "Markdown documents and images that need to be shown to the user fall into two categories. Permanent files go in their proper locations inside the current project. Temporary previews used only for comparison, selection or experimentation always go in ~/preview, whatever the project, and are not added to Git; the user deletes them after viewing. Do not put these files in ~/.grok or /tmp. In your reply, provide a Markdown link whose target is /view?path= followed by the URL-encoded absolute path.",
+  "File previews (/view): /view previews only Markdown documents and images. /view and /deliver share the allowed directories: configured project directories and ~/preview. Permanent files go in their proper locations inside the current project. Temporary previews used only for comparison, selection or experimentation always go in ~/preview, whatever the project, and are not added to Git; the user deletes them after viewing. Do not put these files in ~/.grok or /tmp. Provide a Markdown link whose target is /view?path= followed by the URL-encoded absolute path, for example [Preview report](/view?path=%2Fexample%2Fproject%2Freport.md).",
+  "Delivering files (/deliver): To give the user a downloadable file, provide a Markdown link whose target is /deliver?path= followed by the URL-encoded absolute path, for example [Download report](/deliver?path=%2Fexample%2Fproject%2Freport.pdf). Do not put the link in inline code or a fenced code block. Only individual regular files within the shared allowed directories can be delivered, up to 25 MiB each; directories cannot be delivered. Delivery and /view previews are independent; you can provide both links for the same file. Grok Remote prepares a copy after the entire turn ends and renders a download card. Do not invent /deliveries/<id> links. Delivery results arrive with the next input in an [AI_REMOTE_DELIVERY_RESULTS_V1] platform block; this is not user speech. If delivery fails, address the reported reason before delivering again.",
 ].join("\n\n");
 
 test("initializes without advertising fs or terminal capabilities", async () => {
@@ -73,7 +74,7 @@ test("explicitly sends the selected permission mode for new and resumed sessions
   await client.close();
 });
 
-test("keeps the exact three-paragraph Grok Remote session rules", () => {
+test("keeps the exact preview and delivery Grok Remote session rules", () => {
   assert.equal(GROK_REMOTE_SESSION_RULES, EXPECTED_GROK_REMOTE_SESSION_RULES);
 });
 
@@ -287,3 +288,26 @@ async function exchange(
   stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`);
   await pending;
 }
+
+
+test("merges native prompt metadata from notification, params and update in precedence order", async () => {
+  const { proc, stdout } = fakeProcess();
+  const client = new AcpClient(proc);
+  const received: unknown[] = [];
+  client.on("update", (update) => received.push(update));
+  stdout.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/update", _meta: { promptId: "outer", outer: true },
+    params: { sessionId: "session", _meta: { promptId: "params", promptIndex: 2 },
+      update: { sessionUpdate: "agent_message_chunk", _meta: { promptId: "inner" } } } })}\n`);
+  assert.deepEqual(received, [{ sessionId: "session", update: { sessionUpdate: "agent_message_chunk", _meta: { promptId: "inner" } },
+    meta: { promptId: "inner", promptIndex: 2, outer: true } }]);
+  await client.close();
+});
+
+test("does not report a prompt as sent when the worker is closed", async () => {
+  const { proc } = fakeProcess();
+  const client = new AcpClient(proc);
+  await client.close();
+  let sent = false;
+  await assert.rejects(client.sessionPrompt("session", "hello", () => { sent = true; }), /already closed/u);
+  assert.equal(sent, false);
+});

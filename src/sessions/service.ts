@@ -1,3 +1,4 @@
+import type { DeliveryStore } from "../deliveries/store.ts";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 
@@ -62,6 +63,7 @@ export class SessionService {
   readonly #layout: SessionLayoutStore;
   readonly #now: () => number;
   readonly #isRunning: (sessionId: string) => boolean;
+  readonly #deliveryStore: DeliveryStore | null;
   readonly #attachmentIndex: AttachmentDisplayIndex | null;
   readonly #listeners = new Set<(event: SessionChangeEvent) => void>();
   #mutationQueue: Promise<void> = Promise.resolve();
@@ -75,6 +77,7 @@ export class SessionService {
       now?: () => number;
       isRunning?: (sessionId: string) => boolean;
       attachmentIndex?: AttachmentDisplayIndex;
+      deliveryStore?: DeliveryStore;
     } = {},
   ) {
     this.#projects = projects;
@@ -84,6 +87,7 @@ export class SessionService {
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
     this.#isRunning = options.isRunning ?? (() => false);
     this.#attachmentIndex = options.attachmentIndex ?? null;
+    this.#deliveryStore = options.deliveryStore ?? null;
   }
 
   onChange(listener: (event: SessionChangeEvent) => void): () => void {
@@ -229,6 +233,7 @@ export class SessionService {
     let turns = parseUpdatesJsonl(updates, {
       activePromptIndex: parseActivePromptIndex(rewindPoints),
       attachmentRecords,
+      deliveryRecords: this.#deliveryStore?.deliveriesForSession(sessionId) ?? [],
     });
     if (this.#attachmentIndex) {
       for (const entry of attachmentRecords) {
@@ -344,6 +349,12 @@ export class SessionService {
   }
 
   async discardUnboundPending(): Promise<number> {
+    for (const meta of await this.#store.listMeta()) {
+      if (meta.id.startsWith(PENDING_SESSION_PREFIX) && !meta.grokSessionId) {
+        await this.#deliveryStore?.deleteSession(meta.id);
+        await this.#attachmentIndex?.remove(meta.id);
+      }
+    }
     return this.#store.deleteUnboundPending();
   }
 
@@ -492,6 +503,7 @@ export class SessionService {
   }
 
   async #permanentlyDelete(sessionId: string): Promise<void> {
+    await this.#deliveryStore?.deleteSession(sessionId);
     await this.#disk.delete(sessionId);
     await this.#store.delete(sessionId);
     await this.#attachmentIndex?.remove(sessionId);

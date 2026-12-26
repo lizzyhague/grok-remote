@@ -57,6 +57,22 @@ The service retains assets for the current release and the previous two starts. 
 
 Keep every stable key and its Chinese and English values together in `public/strings.js`. Tests verify that both languages use matching parameters and that keys referenced by frontend and backend code exist. Backend-originated page text should use a key and parameters; internal logs remain English.
 
+## Delivering files for download
+
+Use an ordinary Markdown link in the assistant reply, outside inline code and fenced code blocks:
+
+```markdown
+[Download report](/deliver?path=%2Fexample%2Fproject%2Freport.pdf)
+```
+
+The URL contains the encoded absolute path of a single regular file. `/deliver` and `/view` share the allowed directories: configured project directories and `~/preview`. Deliveries support any non-sensitive file type up to 25 MiB; directories, sensitive names, symlink escapes, and files changed during copying are rejected. `/view` remains a Markdown/image preview; both links can be provided for the same file.
+
+After the entire turn completes, Grok Remote saves a separate copy through `ai-remote-upload`, retained for 30 days. Links are deduplicated across assistant segments, with at most 100 unique paths per turn. Stopping a turn or stopping delivery preparation marks the batch interrupted. The backend publishes `message.updated` results before the terminal turn status; the frontend uses these results for download cards. The model receives the results in a separate `[AI_REMOTE_DELIVERY_RESULTS_V1]` platform block on the next prompt; `/compact` does not consume it.
+
+Actual downloads use authenticated same-origin `GET` or `HEAD /deliveries/<id>`; do not construct that ID in model replies. Downloads validate the login cookie and Origin, force attachment download, and are never cached. Expired or unavailable copies return 410; unrecognized IDs return 404, an unavailable upload service returns 503, and invalid upstream content returns 502. Copies stay downloadable from trashed sessions; rewind and permanent deletion remove their local authorization records.
+
+Private delivery records and pending feedback live in `deliveries/<sessionId>.json` under `GROK_REMOTE_STATE_DIR`. Keep this directory private and preserve it with the other application state when moving the installation. It contains metadata and upload bindings, not file bytes. The download index is rebuilt at startup; deleting this state loses download authorization even if the shared upload service still retains the copy. Orphaned turns recover with interrupted results on startup. Platform rules are sent on `session/new`; resuming a pre-existing native session does not append new rules.
+
 ## Troubleshooting
 
 If the page does not open, check outward from the service: loopback `/healthz`, active process, HTTPS proxy target, then firewall, DNS, and tailnet ACLs.

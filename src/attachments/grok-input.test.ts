@@ -97,3 +97,13 @@ function attachment(
     path: filePath,
   };
 }
+
+
+test("appends delivery feedback as a separate private block after body and attachment paths", () => {
+  const block = "[AI_REMOTE_DELIVERY_RESULTS_V1]\nDelivery results from your previous reply: test\n[/AI_REMOTE_DELIVERY_RESULTS_V1]";
+  assert.deepEqual(buildGrokPrompt("hello", [], block), [{ type: "text", text: "hello" }, { type: "text", text: block }]);
+  const prompt = buildGrokPrompt("hello", [attachment("id", "report.pdf", "application/pdf", "file", "/example/report.pdf", 8)], block);
+  assert.equal(prompt.length, 3);
+  assert.equal(prompt[2]?.type === "text" ? prompt[2].text : "", block);
+  assert.equal(prompt[0]?.type === "text" && prompt[0].text.includes("DELIVERY_RESULTS"), false);
+});

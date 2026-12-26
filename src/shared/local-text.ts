@@ -219,7 +219,7 @@ export function localizeKnownTexts(value: unknown): unknown {
   const record = value as Record<string, unknown>;
   return Object.fromEntries(Object.entries(record).map(([key, item]) => {
     // These fields may contain user or Grok-authored text. Command metadata is the only backend-owned exception.
-    if (["text", "delta", "input", "output"].includes(key)) return [key, item];
+    if (["text", "delta", "input", "output", "deliveries"].includes(key)) return [key, item];
     if (key === "title") {
       const isCommandText = (record.kind === "info" && Array.isArray(record.lines)) ||
         (typeof record.name === "string" && Object.hasOwn(record, "description"));

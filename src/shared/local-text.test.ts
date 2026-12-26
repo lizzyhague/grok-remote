@@ -62,3 +62,9 @@ test("defines every translation key referenced by the backend localizer", () => 
   assert.ok(keys.length > 0);
   assert.deepEqual(keys.filter((key) => !hasText(key)), []);
 });
+
+
+test("keeps delivery metadata unchanged when its filenames match backend notices", () => {
+  const deliveries = [{ status: "failed", name: "This session could not be found.", path: "/example/report.pdf", reason: "unavailable" }];
+  assert.deepEqual(localizeKnownTexts({ deliveries }), { deliveries });
+});

@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { DeliveryStore } from "../deliveries/store.ts";
+import { formatDeliveryResultsBlock } from "../deliveries/message.ts";
+import type { DeliveryResult } from "../deliveries/prepare.ts";
+import type { SharedUploadClient } from "../shared-upload/client.ts";
 import assert from "node:assert/strict";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -443,6 +448,7 @@ function respondingAgent(
   permissionToolCall: Record<string, unknown> | null = null,
   updates: Array<Record<string, unknown>> = [],
   heldMethods: string[] = [],
+  responses: Record<string, unknown> = {},
 ) {
   const requests = new EventEmitter();
   const methods: string[] = [];
@@ -542,13 +548,13 @@ function respondingAgent(
         })}\n`);
         continue;
       }
-      const result = request.method === "initialize"
+      const result = responses[request.method] ?? (request.method === "initialize"
         ? { protocolVersion: 1, agentCapabilities: { loadSession: true } }
         : request.method === "session/new"
         ? { sessionId: "grok-session" }
         : request.method === "session/prompt"
         ? { stopReason: "end_turn" }
-        : {};
+        : {});
       stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`);
     }
   });
@@ -579,3 +585,234 @@ async function ampleMemory(): Promise<MemoryReading> {
     source: "linux-meminfo",
   };
 }
+
+
+type TestUpload = NonNullable<ConstructorParameters<typeof TurnRuntime>[0]["uploads"]>;
+async function deliveryFixture(context: import("node:test").TestContext, options: {
+  updates?: Record<string, unknown>[]; responses?: Record<string, unknown>; uploads?: TestUpload; heldMethods?: string[];
+} = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), "grok-delivery-turn-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "demo"));
+  const file = path.join(root, "demo", "report.txt");
+  await writeFile(file, "report bytes");
+  const catalog = await ProjectCatalog.fromRoots([{ id: "projects", path: root }]);
+  const store = new RemoteSessionStore(path.join(root, "state"));
+  const deliveryStore = await DeliveryStore.open(path.join(root, "state"));
+  const attachmentIndex = await AttachmentDisplayIndex.open(path.join(root, "state"));
+  const presence = new PresenceTracker();
+  const agents: ReturnType<typeof respondingAgent>[] = [];
+  const runtime = new TurnRuntime({ store, projects: catalog, presence, grokBin: "grok", deliveryStore, attachmentIndex,
+    deliveryRoots: [root], availableMemory: ampleMemory,
+    ...(options.uploads ? { uploads: options.uploads } : {}),
+    spawnAgent: () => {
+      const agent = respondingAgent(null, agents.length ? [] : options.updates ?? [], options.heldMethods ?? [], options.responses);
+      agents.push(agent); return agent.agent;
+    },
+  });
+  context.after(async () => { await runtime.dispose(); presence.dispose(); });
+  const events: Array<Record<string, unknown> & { type: string }> = [];
+  const listeners = new EventEmitter();
+  runtime.onEvent((event) => { events.push(event); listeners.emit("event"); });
+  const pending = await store.createPending("projects/demo");
+  const terminal = async (count = 1) => {
+    while (events.filter((event) => event.type === "turn.status" && ["completed", "failed", "interrupted"].includes(String(event.status))).length < count) {
+      await once(listeners, "event");
+    }
+  };
+  const send = (text = "go", sessionId = pending.id) => runtime.sendMessage({ projectId: "projects/demo", sessionId,
+    text, clientMessageId: randomUUID(), attachmentIds: [] });
+  return { root, file, runtime, store, deliveryStore, attachmentIndex, events, agents, pending, terminal, send };
+}
+function deliveryUpdates(text: string): Record<string, unknown>[] {
+  return [
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, _meta: { promptId: "native", promptIndex: 3 } },
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text }, _meta: { promptId: "native", promptIndex: 3 } },
+  ];
+}
+function successfulUploads(onUpload: () => void = () => {}): TestUpload {
+  let input!: Parameters<SharedUploadClient["createTicket"]>[0];
+  return {
+    async createLease() { throw new Error("unused"); },
+    async renewLease(leaseId) { return { leaseId, expiresAtMs: Date.now() + 60_000 }; },
+    async releaseLease() {},
+    async createTicket(value) { input = value; return { ticket: "ticket", expiresAtMs: Date.now() + 60_000, attachment: value }; },
+    async uploadStream(_ticket, size, source) {
+      let bytes = 0;
+      for await (const chunk of source) bytes += chunk.byteLength;
+      assert.equal(bytes, size);
+      onUpload();
+      return { ...input, id: randomUUID(), size, sha256: "test-sha", detectedMime: "text/plain", kind: "file",
+        createdAtMs: Date.now(), expiresAtMs: Date.now() + 60_000 };
+    },
+  };
+}
+
+test("prepares multi-segment replies once, persists binding privately, updates every message before turn completion and feeds back next turn", { timeout: 5_000 }, async (t) => {
+  let uploaded = 0;
+  const updates: Record<string, unknown>[] = [];
+  const actual = await deliveryFixture(t, { uploads: successfulUploads(() => uploaded++), updates });
+  updates.push(...deliveryUpdates(`[report](/deliver?path=${encodeURIComponent(actual.file)})`));
+  await actual.send(); await actual.terminal();
+  assert.equal(uploaded, 1);
+  const changed = actual.events.filter((event) => event.type === "message.updated");
+  assert.equal(changed.length, 2);
+  assert.equal(JSON.stringify(changed).includes('"binding"'), false);
+  const records = actual.deliveryStore.deliveriesForSession("grok-session");
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.promptId, "native");
+  assert.equal(records[0]?.promptIndex, 3);
+  const result = records[0]!.deliveries[0]!;
+  assert.equal(result.status, "available");
+  assert.ok("binding" in result);
+  assert.ok(actual.events.indexOf(changed[1]!) < actual.events.findIndex((event) => event.type === "turn.status" && event.status === "completed"));
+  const restarted = await DeliveryStore.open(path.join(actual.root, "state"));
+  assert.ok(result.status === "available" && restarted.findAvailable(result.attachmentId));
+  await actual.send("next", "grok-session"); await actual.terminal(2);
+  assert.match(JSON.stringify(actual.agents[1]?.prompts), /AI_REMOTE_DELIVERY_RESULTS_V1/u);
+  assert.deepEqual(actual.deliveryStore.getPendingFeedback("grok-session"), []);
+  assert.equal(JSON.stringify(actual.events.filter((event) => event.type === "message.user")).includes("AI_REMOTE_DELIVERY"), false);
+});
+
+for (const stopReason of ["cancelled", "error"] as const) test(`marks every delivery interrupted after ${stopReason} without uploading`, { timeout: 5_000 }, async (t) => {
+  let uploads = 0;
+  const f = await deliveryFixture(t, { updates: deliveryUpdates("[file](/deliver?path=%2Fexample%2Freport.pdf)"),
+    responses: { "session/prompt": { stopReason } }, uploads: successfulUploads(() => uploads++) });
+  await f.send(); await f.terminal();
+  assert.equal(uploads, 0);
+  assert.ok(f.events.filter((event) => event.type === "message.updated").every((event) =>
+    (event.deliveries as DeliveryResult[]).every((item) => item.status === "failed" && item.reason === "interrupted")));
+});
+
+test("missing upload capability reports upload_failed without losing the reply", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t, { updates: deliveryUpdates("[file](/deliver?path=%2Fexample%2Freport.pdf)") });
+  await f.send(); await f.terminal();
+  const result = f.deliveryStore.getPendingFeedback("grok-session")[0]!;
+  assert.deepEqual({ status: result.status, reason: result.status === "failed" ? result.reason : "" }, { status: "failed", reason: "upload_failed" });
+});
+
+for (const action of ["stop", "dispose"] as const) test(`${action} aborts delivery preparation and waits for interrupted results to persist`, { timeout: 5_000 }, async (t) => {
+  let started!: () => void;
+  let aborted = false;
+  const uploading = new Promise<void>((resolve) => { started = resolve; });
+  const uploads = successfulUploads();
+  uploads.uploadStream = async (_ticket, _size, _source, signal) => {
+    started();
+    return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); }, { once: true }));
+  };
+  const dynamic: Record<string, unknown>[] = [];
+  const actual = await deliveryFixture(t, { uploads, updates: dynamic });
+  dynamic.push(...deliveryUpdates(`[file](/deliver?path=${encodeURIComponent(actual.file)})`));
+  await actual.send(); await uploading;
+  assert.equal(actual.runtime.isBusy("grok-session"), true);
+  assert.equal(actual.events.some((event) => event.type === "turn.status" && event.status === "completed"), false);
+  if (action === "stop") await actual.runtime.stop("grok-session"); else await actual.runtime.dispose();
+  await actual.terminal();
+  assert.equal(aborted, true);
+  assert.equal(actual.events.at(-1)?.status, "interrupted");
+  assert.ok(actual.deliveryStore.getPendingFeedback("grok-session").every((item) => item.status === "failed" && item.reason === "interrupted"));
+});
+
+test("compact preserves pending feedback and an unsent prompt does not consume it", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t);
+  await f.send(); await f.terminal();
+  const feedback: DeliveryResult = { status: "failed", reason: "unavailable", path: "/example/report.pdf", name: "report.pdf" };
+  await f.deliveryStore.saveTurnDeliveries("grok-session", { turnId: "previous", deliveries: [feedback], createdAtMs: 1 });
+  await f.runtime.compact("grok-session"); await f.terminal(2);
+  assert.deepEqual(f.deliveryStore.getPendingFeedback("grok-session"), [feedback]);
+  f.runtime.onEvent((event) => {
+    if (event.type === "message.user") f.agents.at(-1)!.agent.process.stdin.destroy();
+  });
+  await f.send("fails before send", "grok-session"); await f.terminal(3);
+  assert.deepEqual(f.deliveryStore.getPendingFeedback("grok-session"), [feedback]);
+});
+
+test("rewind strips private feedback from returned prompt and removes delivery downloads", { timeout: 5_000 }, async (t) => {
+  const feedback: DeliveryResult = { status: "available", path: "/example/report.pdf", name: "report.pdf", size: 8,
+    attachmentId: randomUUID(), expiresAtMs: Date.now() + 60_000, binding: { caller: "grok", projectId: "projects/demo", sessionId: "grok-session" } };
+  const f = await deliveryFixture(t, { responses: { "_x.ai/rewind/points": { rewind_points: [{ prompt_index: 3 }] },
+    "_x.ai/rewind/execute": { success: true, prompt_text: `hello\n\n${formatDeliveryResultsBlock([feedback])}` } } });
+  await f.send(); await f.terminal();
+  await f.deliveryStore.saveTurnDeliveries("grok-session", { turnId: "previous", promptIndex: 3, deliveries: [feedback], createdAtMs: 1 });
+  assert.equal((await f.runtime.rewind("grok-session")).promptText, "hello");
+  assert.equal(f.deliveryStore.findAvailable(feedback.attachmentId), null);
+  assert.deepEqual(f.deliveryStore.getPendingFeedback("grok-session"), []);
+});
+
+test("restart recovers orphaned segments and replays missing updates before interruption, idempotently", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t);
+  for (const event of [
+    { type: "turn.accepted", turnId: "orphan", status: "running" },
+    { type: "message.delta", turnId: "orphan", itemId: "first", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)", promptId: "native", promptIndex: 3 },
+    { type: "message.completed", turnId: "orphan", itemId: "first" },
+    { type: "message.delta", turnId: "orphan", itemId: "partial", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" },
+  ]) await f.store.appendEvent(f.pending.id, { sessionId: f.pending.id, ...event });
+  await f.runtime.markOrphanedTurnsInterrupted();
+  assert.deepEqual(f.events.map((event) => event.type), ["message.updated", "message.updated", "turn.status"]);
+  assert.equal(f.events.at(-1)?.status, "interrupted");
+  assert.equal(f.deliveryStore.deliveriesForSession(f.pending.id)[0]?.promptIndex, 3);
+  assert.equal(JSON.stringify(f.events).includes('"binding"'), false);
+  assert.ok(f.deliveryStore.getPendingFeedback(f.pending.id).every((item) => item.status === "failed" && item.reason === "interrupted"));
+  await f.runtime.markOrphanedTurnsInterrupted();
+  assert.equal(f.events.length, 3);
+});
+
+
+test("delivery detection uses the redacted assistant text sent to the browser", { timeout: 5_000 }, async (t) => {
+  let uploads = 0;
+  const updates: Record<string, unknown>[] = [];
+  const f = await deliveryFixture(t, { updates, uploads: successfulUploads(() => uploads++) });
+  const bound = await f.store.bindGrokSession(f.pending.id, "grok-session");
+  await f.attachmentIndex.register(bound.id, "upload", [{ id: "attachment", originalName: "private-file", path: f.file }]);
+  updates.push(...deliveryUpdates(`[file](/deliver?path=${f.file})`));
+  await f.send("go", bound.id); await f.terminal();
+  assert.equal(uploads, 0);
+  assert.equal(f.events.filter((event) => event.type === "message.delta").some((event) => String(event.text).includes(f.file)), false);
+  assert.equal(f.deliveryStore.getPendingFeedback(bound.id).some((item) => item.status === "available"), false);
+});
+
+test("restart recovers a running delivery turn even when a later turn is queued", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t);
+  for (const event of [
+    { type: "turn.status", turnId: "running", status: "running" },
+    { type: "message.delta", turnId: "running", itemId: "answer", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" },
+    { type: "turn.accepted", turnId: "queued", status: "queued" },
+  ]) await f.store.appendEvent(f.pending.id, { sessionId: f.pending.id, ...event });
+  await f.runtime.markOrphanedTurnsInterrupted();
+  assert.deepEqual(f.events.filter((event) => event.type === "turn.status").map((event) => event.turnId), ["running", "queued"]);
+  assert.equal(f.events[0]?.type, "message.updated");
+  assert.equal(f.deliveryStore.deliveriesForSession(f.pending.id)[0]?.turnId, "running");
+});
+
+test("restart replays saved delivery results when a crash split persistence from browser updates", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t);
+  const result: DeliveryResult = { status: "failed", reason: "unavailable", path: "/example/report.pdf", name: "report.pdf" };
+  await f.deliveryStore.saveTurnDeliveries(f.pending.id, { turnId: "orphan", deliveries: [result], createdAtMs: 1 });
+  for (const event of [
+    { type: "turn.status", turnId: "orphan", status: "running" },
+    { type: "message.delta", turnId: "orphan", itemId: "first", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" },
+    { type: "message.updated", turnId: "orphan", itemId: "first", deliveries: [result] },
+    { type: "message.delta", turnId: "orphan", itemId: "second", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" },
+  ]) await f.store.appendEvent(f.pending.id, { sessionId: f.pending.id, ...event });
+  await f.runtime.markOrphanedTurnsInterrupted();
+  assert.deepEqual(f.events.filter((event) => event.type === "message.updated").map((event) => event.itemId), ["second"]);
+  assert.deepEqual(f.deliveryStore.getPendingFeedback(f.pending.id), [result]);
+});
+
+
+test("native worker exit still drains redacted message chunks and saves interrupted deliveries", { timeout: 5_000 }, async (t) => {
+  const f = await deliveryFixture(t, { heldMethods: ["session/prompt"] });
+  await f.send();
+  const agent = f.agents[0]!;
+  await agent.waitForRequest("session/prompt");
+  (agent.agent.process.stdout as PassThrough).write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "grok-session", update: { sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" } } } })}\n`);
+  agent.agent.killGroup("SIGTERM");
+  await f.terminal();
+  assert.equal(f.events.at(-1)?.status, "failed");
+  assert.equal(f.events.some((event) => event.type === "message.updated"), true);
+  assert.equal(f.deliveryStore.getPendingFeedback("grok-session")[0]?.status, "failed");
+  assert.equal(f.runtime.isBusy("grok-session"), false);
+});

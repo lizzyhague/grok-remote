@@ -75,7 +75,7 @@ The local health check is `http://127.0.0.1:3000/healthz`. The production HTTPS 
 
 ## Sign-in and file viewing
 
-Sign in through the HTTPS entry point. The frontend submits the token to `POST /auth/login`, and the backend issues a `grok-remote-session` cookie with `HttpOnly`, `Secure`, `SameSite=Strict`, and `Path=/`. HTTP file requests, attachment uploads, and WebSocket upgrades all validate this cookie; WebSocket no longer accepts a first-frame `auth` message. After this upgrade, each browser must sign in again; tokens previously stored in localStorage are removed.
+Sign in through the HTTPS entry point. The frontend submits the token to `POST /auth/login`, and the backend issues a `grok-remote-session` cookie with `HttpOnly`, `Secure`, `SameSite=Strict`, and `Path=/`. HTTP file requests, delivery downloads, attachment uploads, and WebSocket upgrades all validate this cookie; WebSocket no longer accepts a first-frame `auth` message. After this upgrade, each browser must sign in again; tokens previously stored in localStorage are removed.
 
 The signed credential has no server-side expiry and does not depend on an in-memory session table. It remains valid across restarts while `GROK_REMOTE_TOKEN` stays unchanged. Rotating that value and restarting invalidates every issued cookie. The browser stores the cookie for 400 days and renews it during authenticated HTTP requests. A long idle period, browser cleanup, or deleting the cookie requires signing in again.
 
@@ -85,11 +85,27 @@ File links use the application's HTTPS origin:
 https://grok.example.com/view?path=%2Fsrv%2Fprojects%2Fdemo%2FREADME.md
 ```
 
-`path` must be a URL-encoded absolute host path; relative paths return 404. Viewing is limited to `.md`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, and `.ico` files inside configured viewable roots (extensions are case-insensitive). Escaping through paths or symlinks, directories, and other extensions return 404; there is no download or directory-browsing fallback.
+`path` must be a URL-encoded absolute host path; relative paths return 404. Viewing is limited to `.md`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, and `.ico` files inside configured viewable roots (extensions are case-insensitive). Escaping through paths or symlinks, directories, and other extensions return 404; use `/deliver` for downloads; directory browsing is unavailable.
 
 `/view` reuses the Markdown renderer and displays images with `<img>`. Unauthenticated visits get a sign-in link that keeps the target. `/raw?path=...` returns content with `nosniff`, a sandbox CSP, and `no-store`. The Service Worker caches only public application assets, never authenticated responses or file contents.
 
 Appearance and interface language are stored only in the browser and are not sent to the server.
+
+## Delivering files for download
+
+Use an ordinary Markdown link in the assistant reply, outside inline code and fenced code blocks:
+
+```markdown
+[Download report](/deliver?path=%2Fexample%2Fproject%2Freport.pdf)
+```
+
+The URL contains the encoded absolute path of a single regular file. `/deliver` and `/view` share the allowed directories: configured project directories and `~/preview`. Deliveries support any non-sensitive file type up to 25 MiB; directories, sensitive names, symlink escapes, and files changed during copying are rejected. `/view` remains a Markdown/image preview; both links can be provided for the same file.
+
+After the entire turn completes, Grok Remote saves a separate copy through `ai-remote-upload`, retained for 30 days. Links are deduplicated across assistant segments, with at most 100 unique paths per turn. Stopping a turn or stopping delivery preparation marks the batch interrupted. The backend publishes `message.updated` results before the terminal turn status; the frontend uses these results for download cards. The model receives the results in a separate `[AI_REMOTE_DELIVERY_RESULTS_V1]` platform block on the next prompt; `/compact` does not consume it.
+
+Actual downloads use authenticated same-origin `GET` or `HEAD /deliveries/<id>`; do not construct that ID in model replies. Downloads validate the login cookie and Origin, force attachment download, and are never cached. Expired or unavailable copies return 410; unrecognized IDs return 404, an unavailable upload service returns 503, and invalid upstream content returns 502. Copies stay downloadable from trashed sessions; rewind and permanent deletion remove their local authorization records.
+
+Private delivery records and pending feedback live in `deliveries/<sessionId>.json` under `GROK_REMOTE_STATE_DIR`. Keep this directory private and preserve it with the other application state when moving the installation. It contains metadata and upload bindings, not file bytes. The download index is rebuilt at startup; deleting this state loses download authorization even if the shared upload service still retains the copy. Orphaned turns recover with interrupted results on startup. Platform rules are sent on `session/new`; resuming a pre-existing native session does not append new rules.
 
 ## Session organization
 

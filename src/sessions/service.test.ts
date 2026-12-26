@@ -1,3 +1,5 @@
+import { DeliveryStore } from "../deliveries/store.ts";
+import type { DeliveryResult } from "../deliveries/prepare.ts";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -453,3 +455,41 @@ function historyCompletedLine(promptId: string, stopReason = "end_turn"): string
     },
   });
 }
+
+
+test("delivery downloads survive trash and restore but are removed with permanently deleted sessions", async (t) => {
+  const f = await createFixture(t);
+  const deliveryStore = await DeliveryStore.open(path.join(f.root, "state"));
+  const delivery: DeliveryResult = { status: "available", path: "/example/report.pdf", name: "report.pdf", size: 8,
+    attachmentId: "12345678-1234-1234-1234-123456789abc", expiresAtMs: Date.now() + 60_000,
+    binding: { caller: "grok", projectId: f.projectId, sessionId: "session-keep" } };
+  await deliveryStore.saveTurnDeliveries("session-keep", { turnId: "turn", deliveries: [delivery], createdAtMs: 1 });
+  const service = new SessionService(f.catalog, f.disk, f.store, f.layout, { deliveryStore });
+  await service.moveToTrash(f.projectId, ["session-keep"], "active");
+  assert.ok(deliveryStore.findAvailable(delivery.attachmentId));
+  await service.restoreTrash(f.projectId, ["session-keep"]);
+  assert.ok(deliveryStore.findAvailable(delivery.attachmentId));
+  await service.moveToTrash(f.projectId, ["session-keep"], "active");
+  assert.deepEqual((await service.deleteTrash(f.projectId, ["session-keep"])).succeeded, ["session-keep"]);
+  assert.equal(deliveryStore.findAvailable(delivery.attachmentId), null);
+  assert.deepEqual(deliveryStore.getPendingFeedback("session-keep"), []);
+  assert.equal((await DeliveryStore.open(path.join(f.root, "state"))).findAvailable(delivery.attachmentId), null);
+});
+
+test("opening history restores delivery metadata and draft cleanup removes pending delivery files", async (t) => {
+  const f = await createFixture(t);
+  const deliveryStore = await DeliveryStore.open(path.join(f.root, "state"));
+  const result: DeliveryResult = { status: "failed", reason: "interrupted", path: "/example/report.pdf", name: "report.pdf" };
+  await deliveryStore.saveTurnDeliveries("session-keep", { turnId: "turn", promptId: "native", deliveries: [result], createdAtMs: 1 });
+  await writeFile(path.join(f.group, "session-keep", "updates.jsonl"), [
+    { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[file](/deliver?path=%2Fexample%2Freport.pdf)" } },
+  ].map((update) => JSON.stringify({ method: "session/update", params: { _meta: { promptId: "native" }, update } })).join("\n"));
+  const service = new SessionService(f.catalog, f.disk, f.store, f.layout, { deliveryStore });
+  const opened = await service.open(f.projectId, "session-keep");
+  assert.equal(opened.tasks.flatMap((task) => task.items).some((item) => item.type === "message" && item.deliveries?.[0]?.status === "failed"), true);
+  const pending = await f.store.createPending(f.projectId);
+  await deliveryStore.saveTurnDeliveries(pending.id, { turnId: "draft", deliveries: [result], createdAtMs: 1 });
+  assert.equal(await service.discardUnboundPending(), 1);
+  assert.deepEqual(deliveryStore.deliveriesForSession(pending.id), []);
+});

@@ -7,11 +7,11 @@ Grok Remote 是单用户自托管的 PWA，用来在手机或电脑上控制主�
 
 ```text
 浏览器 PWA → HTTPS 入口 → 127.0.0.1:<GROK_REMOTE_PORT>
-                              ├→ Unix socket 上的共享 ai-remote-upload（仅附件）
+                              ├→ Unix socket 上的共享 ai-remote-upload（上传附件与交付副本）
                               └→ 按需 Worker：grok agent stdio（ACP JSON-RPC）
 ```
 
-浏览器只看到为这个应用设计的小协议，拿不到绝对路径、ACP 内部 id 或终端能力。
+浏览器只看到为这个应用设计的小协议，拿不到附件存储路径、私有上传绑定或终端能力。
 
 ## 模块
 
@@ -24,6 +24,7 @@ Grok Remote 是单用户自托管的 PWA，用来在手机或电脑上控制主�
 | `src/commands` | 斜杠命令目录与执行 |
 | `src/projects` | 项目白名单解析 |
 | `src/attachments` | 把上传的附件编成路径说明交给 CLI，并把页面上的已知附件路径换成原名 |
+| `src/deliveries` | 交付私有记录、文件副本核对、下载查询与下一轮回告 |
 | `src/shared-upload` | 独立项目 `ai-remote-upload` 的薄客户端 |
 | `src/shared` | 后端发给页面的稳定文案编号和参数 |
 | `src/platform` | 平台差异（可用内存读取等） |
@@ -53,6 +54,12 @@ Worker。
 会话正文以 Grok 自己的磁盘会话为准；本应用额外保存进行中的一轮、事件日志、权限
 模式、原生 session id、归档/回收站标记，以及会话附件显示索引（id / 原名 / 真实路径，
 只给页面转换用）。
+
+## 文件交付
+
+`/deliver?path=...` 链接指向单个文件，与 `/view` 共用配置的项目目录和 `~/preview`。后端核对普通文件身份、敏感文件名、25 MiB 上限和读取中途变动，再通过共享上传服务保存 30 天的副本。所有助手段落在整轮结束时统一准备，停止与关机可中止准备。
+
+`deliveries/` 下按会话保存私有的原子 JSON，记录各轮交付与待随下一条输入发送的回告。启动时重建附件 ID 下载索引。历史优先按原生 prompt ID、其次按索引拼回公开结果，缺少元数据时按路径集合顺序兜底，然后再分页。实时 `message.updated` 在最终回合状态前发出，并支持事件补传。浏览器投影不带上传绑定。rewind 与永久删除撤销本地下载权限，回收站保留权限。下载使用需要登录的 `GET/HEAD /deliveries/<id>`，带附件下载与 sandbox 响应头。
 
 ## 权限
 

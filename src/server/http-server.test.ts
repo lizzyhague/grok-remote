@@ -676,3 +676,110 @@ async function sendTestRequest(socket: WebSocket, request: object): Promise<unkn
   socket.send(JSON.stringify(request));
   return JSON.parse(String((await response)[0]));
 }
+
+test("delivery downloads require authentication and origin, validate routes, and stream GET/HEAD with safe headers", async (t) => {
+  const { IncomingMessage } = await import("node:http");
+  const { Socket } = await import("node:net");
+  const { SharedUploadError } = await import("../shared-upload/types.ts");
+  const id = "12345678-1234-1234-1234-123456789abc";
+  const delivery = { status: "available" as const, path: "/example/report.pdf", name: '报告"\r\n.pdf',
+    attachmentId: id, size: 5, expiresAtMs: Date.now() + 60_000,
+    binding: { caller: "grok" as const, projectId: "projects/demo", sessionId: "session" } };
+  const harness = emptyServices();
+  let calls = 0;
+  let length = "5";
+  let upstreamError: Error | null = null;
+  const server = new RemoteWebSocketServer({ token: "test-secret-token-value-32chars!!", services: harness.services, webRoot: WEB_ROOT,
+    findDelivery: (key) => key === id ? delivery : null,
+    uploads: { async upload() { throw new Error("unused"); }, async getContent(binding, key) {
+      calls++;
+      assert.deepEqual(binding, delivery.binding);
+      assert.equal(key, id);
+      if (upstreamError) throw upstreamError;
+      const source = new IncomingMessage(new Socket());
+      source.headers["content-length"] = length;
+      source.push(Buffer.from("hello")); source.push(null);
+      return source;
+    } },
+  });
+  t.after(async () => { await server.close(); await harness.turns.dispose(); harness.services.presence.dispose(); });
+  const address = await server.listen(0);
+  const base = `http://${address.host}:${address.port}`;
+  const url = `${base}/deliveries/${id}`;
+  const cookie = await loginCookie(base);
+  const unauthenticated = await fetch(url);
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.headers.get("cache-control"), "no-store");
+  assert.equal((await fetch(url, { headers: { cookie, origin: "https://evil.example" } })).status, 403);
+  const wrongMethod = await fetch(url, { method: "POST", headers: { cookie } });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get("allow"), "GET, HEAD");
+  for (const route of ["invalid", `${id}/extra`, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]) {
+    assert.equal((await fetch(`${base}/deliveries/${route}`, { headers: { cookie } })).status, 404);
+  }
+  assert.equal(calls, 0);
+  for (const method of ["GET", "HEAD"]) {
+    const response = await fetch(url, { method, headers: { cookie } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/octet-stream");
+    assert.equal(response.headers.get("content-length"), "5");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(response.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    assert.ok(response.headers.get("set-cookie"));
+    const disposition = response.headers.get("content-disposition")!;
+    assert.match(disposition, /^attachment; filename="/u);
+    assert.match(disposition, /filename\*=UTF-8''%E6%8A%A5%E5%91%8A/u);
+    assert.equal(/[\r\n]/u.test(disposition), false);
+    assert.equal(await response.text(), method === "HEAD" ? "" : "hello");
+  }
+  const called = calls;
+  delivery.expiresAtMs = Date.now();
+  assert.equal((await fetch(url, { headers: { cookie } })).status, 410);
+  assert.equal(calls, called);
+  delivery.expiresAtMs = Date.now() + 60_000;
+  for (const [code, status, expected] of [["attachment_unavailable", 404, 410], ["not_found", 404, 503],
+    ["unavailable", 503, 503], ["invalid_response", 500, 502]] as const) {
+    upstreamError = new SharedUploadError(code, "upstream", status);
+    assert.equal((await fetch(url, { headers: { cookie } })).status, expected);
+  }
+  upstreamError = new Error("network unavailable");
+  assert.equal((await fetch(url, { headers: { cookie } })).status, 502);
+  upstreamError = null;
+  for (const invalid of ["6", "nonsense", ""]) {
+    length = invalid;
+    assert.equal((await fetch(url, { headers: { cookie } })).status, 502);
+  }
+});
+
+test("delivery downloads return 503 without the upload service and abort pending upstream work on close", async (t) => {
+  const id = "12345678-1234-1234-1234-123456789abc";
+  const delivery = { status: "available" as const, path: "/example/report.pdf", name: "report.pdf", attachmentId: id,
+    size: 5, expiresAtMs: Date.now() + 60_000,
+    binding: { caller: "grok" as const, projectId: "projects/demo", sessionId: "session" } };
+  for (const enabled of [false, true]) {
+    const harness = emptyServices();
+    let started!: () => void;
+    let aborted = false;
+    const pending = new Promise<void>((resolve) => { started = resolve; });
+    const server = new RemoteWebSocketServer({ token: "test-secret-token-value-32chars!!", services: harness.services, webRoot: WEB_ROOT,
+      findDelivery: () => delivery,
+      ...(enabled ? { uploads: { async upload() { throw new Error("unused"); }, getContent(_binding, _id, signal) {
+        started();
+        return new Promise<import("node:http").IncomingMessage>((_resolve, reject) => {
+          signal!.addEventListener("abort", () => { aborted = true; reject(new Error("cancelled")); }, { once: true });
+        });
+      } } satisfies NonNullable<import("./http-server.ts").RemoteWebSocketServerOptions["uploads"]> } : {}),
+    });
+    t.after(async () => { await server.close(); await harness.turns.dispose(); harness.services.presence.dispose(); });
+    const address = await server.listen(0);
+    const base = `http://${address.host}:${address.port}`;
+    const cookie = await loginCookie(base);
+    const response = fetch(`${base}/deliveries/${id}`, { headers: { cookie } });
+    if (enabled) {
+      await withTimeout(pending, "starting upstream content request");
+      await withTimeout(server.close(), "aborting download on shutdown");
+      assert.equal(aborted, true);
+      assert.equal((await response).status, 502);
+    } else assert.equal((await response).status, 503);
+  }
+});

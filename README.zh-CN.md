@@ -72,7 +72,7 @@ Node 回环端口是两项独立配置，不要求使用相同数字。
 
 通过 HTTPS 入口登录。前端将令牌提交到 `POST /auth/login`，后端签发
 `grok-remote-session` cookie（`HttpOnly`、`Secure`、`SameSite=Strict`、`Path=/`）。
-HTTP 文件请求、附件上传和 WebSocket 握手统一检查该 cookie；WebSocket 不再接受首帧 `auth`。
+HTTP 文件请求、交付下载、附件上传和 WebSocket 握手统一检查该 cookie；WebSocket 不再接受首帧 `auth`。
 升级后各浏览器需要重新登录一次，旧版 localStorage 中的令牌会被删除。
 
 签名凭据没有服务端到期时间，也不依赖内存会话表。保持 `GROK_REMOTE_TOKEN` 不变，
@@ -89,13 +89,29 @@ https://grok.example.com/view?path=%2Fsrv%2Fprojects%2Fdemo%2FREADME.md
 `path` 必须是 URL 编码后的主机绝对路径，相对路径返回 404。
 只允许访问配置允许查看的根目录内的 `.md`、`.svg`、`.png`、`.jpg`、`.jpeg`、`.gif`、
 `.webp`、`.avif`、`.bmp`、`.ico` 文件（后缀不区分大小写）。路径越界、软链接逃逸、
-目录和其它后缀均返回 404，没有下载兜底或目录浏览。
+目录和其它后缀均返回 404，下载使用独立的 `/deliver`，不提供目录浏览。
 
 `/view` 在浏览器中复用 Markdown 渲染器，图片使用 `<img>`；未登录时提供登录入口并保留
 目标链接。`/raw?path=...` 返回文件内容，带 `nosniff`、CSP sandbox 和 `no-store`。
 Service Worker 仅缓存公开的应用静态文件，不缓存鉴权响应或文件内容。
 
 外观和界面语言只保存在浏览器中，不发送到服务器。
+
+## 交付文件下载
+
+在助手回复正文中使用普通 Markdown 链接，不要放进行内代码或围栏代码块：
+
+```markdown
+[下载报告](/deliver?path=%2Fexample%2Fproject%2Freport.pdf)
+```
+
+URL 中填写单个普通文件经 URL 编码的绝对路径。`/deliver` 与 `/view` 共用允许目录：配置的项目目录和 `~/preview`。交付支持任意非敏感文件类型，单文件不超过 25 MiB；目录、敏感文件名、软链接逃逸和复制途中变动的文件都会被拒绝。`/view` 仍只预览 Markdown 和图片，同一文件可以同时给出两个链接。
+
+整轮回复结束后，Grok Remote 通过 `ai-remote-upload` 保存独立副本，保留 30 天。多段助手回复中的路径会合并去重，每轮最多 100 个不同路径。停止回合或中止交付准备会把整批标记为中断。后端在最终回合状态之前发送 `message.updated` 结果，供前端渲染下载卡片。结果在下一条输入中通过独立的 `[AI_REMOTE_DELIVERY_RESULTS_V1]` 平台块告知模型；`/compact` 不消费回告。
+
+实际下载使用需要登录且同源的 `GET` 或 `HEAD /deliveries/<id>`，模型不要自行编造这个 ID。下载校验登录 Cookie 和 Origin，强制作为附件保存且不缓存。过期或已不可用的副本返回 410，未知 ID 返回 404，上传服务不可用返回 503，上游内容异常返回 502。移入回收站后仍可下载；rewind 和永久删除会移除对应的本地下载授权记录。
+
+交付私有记录和待回告保存在 `GROK_REMOTE_STATE_DIR` 下的 `deliveries/<sessionId>.json` 中。该目录应保持私有权限，迁移时与其他应用状态一起保留；其中只有元数据和上传绑定，没有文件正文。下载索引在启动时重建；删除这些状态后，即使共享上传服务仍保留副本，也会失去本地下载授权。启动时会为孤儿回合恢复中断结果。平台规则通过 `session/new` 发送，恢复已有原生会话时不会追加新规则。
 
 ## 会话整理
 
