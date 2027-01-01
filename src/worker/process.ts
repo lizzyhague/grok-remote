@@ -5,11 +5,15 @@ import { memoryLowMessage, type MemoryReading } from "../platform/system-resourc
 export const DEFAULT_MAX_WORKERS = 4;
 export const DEFAULT_MIN_FREE_MEMORY_BYTES = 512 * 1_048_576;
 export const WORKER_EXIT_WAIT_MS = 8_000;
+const DESCENDANT_EXIT_WAIT_MS = 500;
+const KILL_EXIT_WAIT_MS = 2_000;
+const EXIT_POLL_INTERVAL_MS = 20;
 
 export type SpawnedAgent = {
   pid: number;
   process: ChildProcessWithoutNullStreams;
   killGroup: (signal: NodeJS.Signals) => void;
+  isGroupAlive?: () => boolean;
 };
 
 export type SpawnAgent = (options: {
@@ -27,24 +31,28 @@ export const spawnGrokAgent: SpawnAgent = (options) => {
     windowsHide: true,
   }) as ChildProcessWithoutNullStreams;
 
-  if (child.pid === undefined) {
+  if (child.pid === undefined || child.pid <= 0) {
     throw new Error("Could not start the Grok worker.");
   }
 
+  const pid = child.pid;
   return {
-    pid: child.pid,
+    pid,
     process: child,
     killGroup: (signal) => {
       try {
-        process.kill(-child.pid!, signal);
-      } catch {
-        try {
-          child.kill(signal);
-        } catch {
-          // The process has already exited.
+        process.kill(-pid, signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+          try {
+            child.kill(signal);
+          } catch {
+            // The process has already exited.
+          }
         }
       }
     },
+    isGroupAlive: () => processGroupAlive(pid),
   };
 };
 
@@ -76,21 +84,52 @@ export async function terminateAgent(
   agent: SpawnedAgent,
   waitMs = WORKER_EXIT_WAIT_MS,
 ): Promise<void> {
-  const exited = new Promise<void>((resolve) => {
-    if (agent.process.exitCode !== null || agent.process.killed) {
-      resolve();
-      return;
-    }
-    agent.process.once("exit", () => resolve());
-  });
+  if (hasProcessExited(agent.process) && !isGroupAlive(agent)) {
+    return;
+  }
 
   agent.killGroup("SIGTERM");
-  const timeout = new Promise<"timeout">((resolve) => {
-    setTimeout(() => resolve("timeout"), waitMs).unref();
-  });
-  const result = await Promise.race([exited.then(() => "exited" as const), timeout]);
-  if (result === "timeout") {
-    agent.killGroup("SIGKILL");
-    await exited;
+  if (await waitForGroupExit(agent, waitMs, DESCENDANT_EXIT_WAIT_MS)) {
+    return;
+  }
+
+  agent.killGroup("SIGKILL");
+  await waitForGroupExit(agent, KILL_EXIT_WAIT_MS, KILL_EXIT_WAIT_MS);
+}
+
+function hasProcessExited(child: ChildProcessWithoutNullStreams): boolean {
+  return typeof child.exitCode === "number" || typeof child.signalCode === "string";
+}
+
+function isGroupAlive(agent: SpawnedAgent): boolean {
+  return agent.isGroupAlive ? agent.isGroupAlive() : false;
+}
+
+function processGroupAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function waitForGroupExit(
+  agent: SpawnedAgent,
+  graceMs: number,
+  descendantGraceMs: number,
+): Promise<boolean> {
+  let deadline = Date.now() + graceMs;
+  let mainExitedAt: number | null = null;
+  for (;;) {
+    const mainExited = hasProcessExited(agent.process);
+    if (mainExited && !isGroupAlive(agent)) return true;
+    if (mainExited && mainExitedAt === null) {
+      mainExitedAt = Date.now();
+      deadline = Math.min(deadline, mainExitedAt + descendantGraceMs);
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, EXIT_POLL_INTERVAL_MS));
   }
 }
