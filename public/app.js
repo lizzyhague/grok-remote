@@ -335,7 +335,9 @@ elements.commandMenuButton.addEventListener("click", () => {
   elements.messageInput.focus();
   state.slashMenu?.handleInput();
 });
-elements.rewindShortcut.addEventListener("click", () => void state.slashMenu?.runShortcut("rewind"));
+elements.rewindShortcut.addEventListener("click", () =>
+  void state.slashMenu?.runShortcut("rewind", null, elements.rewindShortcut)
+);
 elements.alwaysApproveShortcut.addEventListener("click", () => void toggleAlwaysApprove());
 elements.attachmentButton.addEventListener("click", () => {
   elements.attachmentInput.click();
@@ -2510,6 +2512,18 @@ async function ensureSlashMenu() {
     input: elements.messageInput,
     element: byId("slash-menu"),
     request,
+    confirm: (message, options = {}) => confirmDialogController.show(message, {
+      danger: true,
+      ...options,
+      title: options?.title || t("confirm.title"),
+    }),
+    context: () => ({
+      projectId: state.projectId,
+      sessionId: state.currentSessionId,
+      blocked: state.socket?.readyState !== WebSocket.OPEN || !state.connectionReady ||
+        !state.currentSessionId || state.busy || state.taskRunning ||
+        state.navigationBusy || state.sessionLoading,
+    }),
     onResult: handleCommandResult,
     onError: (error) => showNotice(errorMessage(error), TEMPORARY_ERROR),
     onBusy: (busy) => {
