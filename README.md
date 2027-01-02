@@ -2,11 +2,13 @@
 
 English | [中文](README.zh-CN.md)
 
-Grok Remote is a single-user, self-hosted PWA for controlling the Grok Build CLI on a Linux or macOS host from a phone or computer.
+Grok Remote is a single-user, self-hosted PWA for controlling the Grok Build CLI 1.x on a Linux or macOS host from a phone or computer.
 
 Messages are composed in the browser and sent in full. Once the backend accepts a message, the page may be closed while an on-demand worker (`grok agent stdio`) completes the turn.
 
 > This is not an official product or a multi-user account system. It assumes the person deploying it is the only trusted user.
+
+> Compatibility: Grok Remote supports Grok Build CLI 1.x only. It is not compatible with Grok Build CLI 2.x and will not be updated for 2.x.
 
 Grok Remote is deployed separately from Codex Remote and uses a different entry point. The projects keep their UI layout, visual design, and common interactions aligned while adapting product-specific capabilities independently. See [`docs/deployment.md`](docs/deployment.md) for the shared deployment boundaries.
 
@@ -26,7 +28,7 @@ Browser PWA
   -> Grok Remote Node backend on 127.0.0.1:<GROK_REMOTE_PORT>
   -> shared ai-remote-upload on a Unix socket (attachments only)
   -> only while work is running: grok agent stdio (ACP JSON-RPC)
-  -> native Grok sessions in ~/.grok/sessions/<grouped-by-working-directory>/<session-id>/
+  -> native Grok 1.x sessions in ~/.grok/sessions/<grouped-by-working-directory>/<session-id>/
 ```
 
 The service listens on `127.0.0.1` only. The browser sees a small protocol designed for this PWA and never connects directly to ACP, the filesystem, or a terminal.
@@ -35,7 +37,7 @@ The service listens on `127.0.0.1` only. The browser sees a small protocol desig
 
 - A Linux or macOS host
 - Node.js 24 or later
-- `grok` installed and signed in
+- Grok Build CLI 1.x (`grok`) installed and signed in (2.x is not supported)
 - A `projects.json` allowlist (it may be shared with another Remote through `GROK_REMOTE_PROJECTS_CONFIG`)
 - For attachments, the separate [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) service running as the same Unix user
 

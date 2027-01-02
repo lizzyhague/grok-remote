@@ -8,9 +8,9 @@ Do not commit real tokens or host paths. `config/projects.json`, `deploy/grok-re
 
 ## 1. Prepare the runtime account
 
-Run the service as the Unix user that already has Grok installed and signed in. Grok reads that user's `~/.grok`, the application writes `~/.grok-remote`, and attachments use a socket owned by the same user.
+Run the service as the Unix user that already has Grok Build CLI 1.x installed and signed in. Grok reads that user's `~/.grok`, the application writes `~/.grok-remote`, and attachments use a socket owned by the same user. Grok Build CLI 2.x is not supported.
 
-Verify the login environment (Node.js 24 or later is required):
+Verify the login environment (Node.js 24 or later and Grok Build CLI 1.x are required):
 
 ```bash
 id -un; id -gn; printf '%s\n' "$HOME"

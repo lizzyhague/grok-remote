@@ -2,7 +2,7 @@
 
 English | [中文](architecture.zh-CN.md)
 
-Grok Remote is a single-user, self-hosted PWA for controlling the Grok CLI from a phone or computer. The backend listens on `127.0.0.1` only; HTTPS is a separate entry layer.
+Grok Remote is a single-user, self-hosted PWA for controlling the Grok Build CLI 1.x from a phone or computer. The backend listens on `127.0.0.1` only; HTTPS is a separate entry layer.
 
 ```text
 Browser PWA -> HTTPS entry point -> 127.0.0.1:<GROK_REMOTE_PORT>
@@ -50,7 +50,7 @@ A process starts only when work needs to run. If an accepted message has no work
 
 After the backend accepts a message, the page may close while the turn completes and is saved. Reopening resumes the live stream or loads the completed reply.
 
-Grok's native session is the source of truth for conversation content. The application additionally stores active-turn state, events, permission mode, native session ID, archive and trash marks, and an attachment display index containing IDs, original names, and real paths.
+Grok Build CLI 1.x's native on-disk session layout under `~/.grok/sessions/` is the source of truth for session metadata and conversation content (Grok Build CLI 2.x changed this layout and is not supported). The application additionally stores active-turn state, events, permission mode, native session ID, archive and trash marks, and an attachment display index containing IDs, original names, and real paths.
 
 ## File deliveries
 

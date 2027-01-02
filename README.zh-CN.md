@@ -2,11 +2,13 @@
 
 [English](README.md) | 中文
 
-单用户、自托管 PWA。在手机或电脑上控制 Linux 或 macOS 主机上的 Grok Build CLI。
+单用户、自托管 PWA。在手机或电脑上控制 Linux 或 macOS 主机上的 Grok Build CLI 1.x。
 
 消息在浏览器里编完再发。后端接受后可以关掉页面，本轮由按需 Worker（`grok agent stdio`）继续跑。
 
 > 不是官方产品，也不是多人账户。部署者是唯一受信任的使用者。
+
+> 兼容范围：本项目仅适配 Grok Build CLI 1.x，不兼容 Grok Build CLI 2.x，且不再适配 2.x。
 
 本应用与 Codex Remote 独立部署并使用不同入口，UI 布局、视觉和通用交互保持同步；Grok 能力差异单独适配。通用部署边界见 [`docs/deployment.zh-CN.md`](docs/deployment.zh-CN.md)。
 
@@ -20,7 +22,7 @@
   → 127.0.0.1:<GROK_REMOTE_PORT> 上的 Grok Remote Node 后端
   → Unix socket 上的共享 ai-remote-upload（仅附件）
   → 仅在需要执行时：grok agent stdio（ACP JSON-RPC）
-  → Grok 原生会话 ~/.grok/sessions/<按工作目录分组>/<session-id>/
+  → Grok 1.x 原生会话 ~/.grok/sessions/<按工作目录分组>/<session-id>/
 ```
 
 服务只绑 `127.0.0.1`。浏览器只看见为本 PWA 准备的小协议，不会直接碰到 ACP、文件系统或终端。
@@ -29,7 +31,7 @@
 
 - Linux 或 macOS 主机
 - Node.js 24 或更新版本
-- 已安装并登录 `grok`
+- 已安装并登录 Grok Build CLI 1.x（`grok`），不支持 2.x
 - 一份项目白名单 `projects.json`（可与其它 Remote 共用，用 `GROK_REMOTE_PROJECTS_CONFIG` 指向）
 - 使用附件时，需要与 Grok Remote 同一 Unix 账号运行的独立 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) 服务
 

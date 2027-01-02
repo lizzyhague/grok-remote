@@ -10,10 +10,10 @@
 
 ## 1. 准备
 
-服务由**已经安装并登录 Grok 的 Unix 用户**运行：Grok 从该用户的 `~/.grok` 读登录状态，
-应用把自己的状态写进 `~/.grok-remote`，附件也要访问同一用户下的 socket。
+服务由**已经安装并登录 Grok Build CLI 1.x 的 Unix 用户**运行：Grok 从该用户的 `~/.grok` 读登录状态，
+应用把自己的状态写进 `~/.grok-remote`，附件也要访问同一用户下的 socket。不支持 Grok Build CLI 2.x。
 
-在该用户的登录环境中核验（要求 Node.js 24 以上，且 `grok` 能真的用起来）：
+在该用户的登录环境中核验（要求 Node.js 24 以上和 Grok Build CLI 1.x，且 `grok` 能真的用起来）：
 
 ```bash
 id -un; id -gn; printf '%s\n' "$HOME"
